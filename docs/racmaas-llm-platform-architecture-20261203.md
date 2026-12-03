@@ -14,6 +14,9 @@ It does not revisit lab-seat placement. That answer is settled and recorded in
 `docs/racmaas-venue-utilization-20261203.md`: racmaas is a product inference
 backend, not a lab host.
 
+See also `docs/racmaas-jira-backlog-20261203.md` — the same findings split into
+epics and stories with acceptance criteria, for tracking.
+
 ---
 
 ## 1. Verdict in one page
@@ -244,6 +247,74 @@ the serving tier down with no PodDisruptionBudget to slow it.
 This is the root cause that makes every other defect durable: there is no mechanism
 that would notice a change, review it, or revert it.
 
+### 3.11 Configuration management — is AAP already doing this?
+
+**It manages racmaas not at all, and wires racmaas into workshops a great deal.**
+Those are different things and the distinction matters. Read directly from the
+`aap2-prod0` controller database (`automationcontroller`, 281,515 job templates
+carrying 12 GB of `extra_vars`):
+
+| | Observed |
+|---|---|
+| Inventories | 3: `Demo Inventory`, `RHPDS default`, `babylon default` |
+| Hosts | **1** (`localhost`) — racmaas is enrolled nowhere |
+| Organizations | 3: Default, RHPDS, babylon |
+| Job templates | 281,522 (one per run — a job-template-per-launch pattern, not a curated library) |
+| Projects | 551, all `agnosticd` forks |
+| Templates **named** for the cluster (`rac-maas`/`dfw3`) | **0** |
+| Templates whose `extra_vars` reference `apps.ocp-rac-maas` | **38** |
+| … of those, the LiteLLM endpoint (`litellm.apps.ocp-rac-maas` `/v1`) | 21 |
+| … of those, the LiteMaaS frontend (`litemaas.apps.ocp-rac-maas`) | 17 |
+| … of those, a direct or `-external` route | **0** |
+| Templates whose `extra_vars` reference public `maas-rhdp.apps.maas` | 98,677 |
+
+Three things follow.
+
+1. **AAP is the RHPDS *environment-provisioning* engine, not a cluster manager.**
+   It runs `ansible/main.yml` from `agnosticd` to stand up workshop environments
+   and tear them down again — ~2,000 jobs/day. It never enrolls racmaas as a host
+   and never applies config to it. Racmaas is a hand-built UPI cluster with no
+   Machines, no MachineSets and no autoscaler; it was never an agnosticd target.
+2. **"maas" in AAP usually means the opposite of racmaas.** The `maas`-named
+   config families — `private-maas`, `private-llmaas`, `rhdp-maas-service` —
+   provision *tenant* MaaS demo environments. They are consumers of a MaaS
+   endpoint, not operators of this one. A search for "maas" returns 1,402 job
+   templates, almost none of which touch `ocp-rac-maas`.
+3. **But 38 templates do wire tenants to racmaas, and they wire them correctly.**
+   The `maas_sandbox` block in those jobs is:
+
+   ```json
+   "maas_sandbox": {"credentials": [{
+     "api_base_url": "https://litellm.apps.ocp-rac-maas.rs-dfw3.infra.demo.redhat.com/v1",
+     ...
+   }]}
+   ```
+
+   The 21 LiteLLM-referencing templates come from two families — `openshift-cnv`
+   (15: `ocp4-lightspeed-cnv`) and `agd-v2` (6: `rhdp-maas-service`,
+   `agentic-ai-openshift-aws`) — across `2026-08-18` → `2026-10-07`. They
+   provision onto a **shared base cluster via the OpenShift Sandbox API**, and
+   they hand the tenant a **LiteLLM virtual key**, not a direct route.
+
+That third point changes what RAC-09 means. The governed door is not merely
+provisioned; it is what AAP *tells tenants to use*. The bypass happens one layer
+up, in the quickstart application configs, which hardcode direct routes — for
+example `https://qwen3-14b-direct-llm-hosting.apps.ocp-rac-maas.rs-dfw3.infra.demo.redhat.com/v1`
+with no key. So:
+
+- **2.3 is not "add authentication".** Keys already exist and are already issued.
+  It is "get the applications to use the keys they were given", which is a config
+  and documentation problem, not a new capability.
+- **The 14 allowlisted callers are most likely the shared base clusters** hosting
+  these tenants. 0.2 should confirm that rather than assume it.
+- **RAC-01/RAC-02 are still genuinely absent.** There is no automation to adopt
+  for *managing* the cluster; AAP's role is downstream of it.
+
+One incidental finding, outside racmaas scope but worth recording: AAP job
+`extra_vars` contain plaintext `openshift_cluster_admin_token` and
+`bastion_ansible_ssh_pass` values for the environments they provision (12 GB of
+them). That is an AAP-side secret-handling question, not a racmaas one.
+
 ---
 
 ## 4. The request path as observed
@@ -373,10 +444,10 @@ sequenced so that no later step depends on an unproven earlier one.
 
 | # | Action | Value | Risk | Effect |
 |---|---|---|---|---|
-| 0.1 | **Scale `qwen3-14b-xeon-bench` to 0** (confirm the benchmark is complete first) | 5 | 1 | Frees **256 cores** — 44% of cluster requests. One `oc scale`, fully reversible. |
+| 0.1 | **Scale `qwen3-14b-xeon-bench` to 0** (benchmark confirmed complete, §10) | 5 | 1 | Frees **256 cores** — 44% of cluster requests. One `oc scale`, fully reversible. |
 | 0.2 | **Enable router access logging for 24h**, then disable | 5 | 1 | Names the 14 allowlisted callers for the first time. Time-boxed, no behaviour change. |
 | 0.3 | **Set `haproxy.router.openshift.io/timeout=300s`** on the 21 default routes | 4 | 1 | Removes truncation on long generations and streams. |
-| 0.4 | **Delete the 4 dead routes** (or scale their targets up) | 3 | 1 | Removes published 503s and catalog confusion. |
+| 0.4 | **Delete the dead routes** — `qwen3-235b-direct` + `qwen3-235b-external` (retired, §10); scale up or delete `gpt-oss-120b-direct` + `whisper-gaudi` | 3 | 1 | Removes published 503s and catalog confusion. |
 | 0.5 | **Record the public-MaaS → racmaas dependency** in the change record | 4 | 1 | Converts an unannounced outage risk into a known one. Documentation only. |
 | 0.6 | **Write a PDB for `granite-3.2-8b` and `microsoft-phi-4`** | 3 | 1 | Stops a drain from taking the two hot models down at once. |
 
@@ -403,7 +474,7 @@ coordination. It frees a quarter of the cluster and makes the next phase measura
 | 2.2 | **Right-size:** `qwen3-14b` TP 4→2 (or 1), collapse the three identical qwen3-14b deployments into one | 4 | 3 | Frees ~8–12 devices today. Correctly sized, current load fits in ~2 devices. |
 | 2.3 | **Single authenticated door:** route all `-external`/`-direct` traffic through LiteLLM (or `fleet-controller`), retire raw unauthenticated access | 5 | 4 | The prerequisite for attribution, quota, routing and deprecation. Highest value; sequenced late because it needs client coordination. |
 | 2.4 | **Consolidate the two stacks** into one control plane with one catalogue | 4 | 3 | Ends the 22-vs-10-vs-8 catalogue divergence. |
-| 2.5 | **Give the CPU arm a defined role:** either a dedicated production replica with a pinned image and HPA, or a benchmark replica isolated from DeepField | 4 | 3 | Removes the "benchmark is production" ambiguity. |
+| 2.5 | **Promote the CPU arm to a defined production tier** (§10): pinned image, HPA on queue depth, own SLO — not isolated, not removed | 4 | 3 | Resolves "production-ish" into production. The tier that serves 48% of traffic stops being least protected. |
 
 ### Phase 3 — remove the walls (quarter)
 
@@ -413,6 +484,7 @@ coordination. It frees a quarter of the cluster and makes the next phase measura
 | 3.2 | **Add dynamic storage** (ODF or NFS) and move model weights off `emptyDir` | 5 | 3 | Retires the storage wall; enables warm starts and stateful workloads. |
 | 3.3 | **Build a model-cache and artifact path** (registry or Quay promotion + pinned digests) | 4 | 2 | Completes RAC-02/RAC-24. |
 | 3.4 | **Move `llama-31-70b` to Gaudi** or retire it | 3 | 3 | Removes the worst latency path and a 64-thread CPU hog. |
+| 3.5 | **Add `NetworkPolicy` to `llm-hosting`** — deny-by-default, allow ingress-router → predictors | 2 | 2 | Closes RAC-26. Safe only after 2.3 gives a single door; before that, policies would encode the four-front-door mess. |
 
 ### Phase 4 — raise utilization deliberately
 
@@ -499,22 +571,22 @@ The target is not more hardware. It is the same 24 devices with:
   batch work.
 - **Do not start with the proxy.** 2.3 is the highest-value change and the highest
   risk. Do 0.2 first so you know who the clients are before you ask them for keys.
-- **Do not delete a "dead" workload without confirming intent.** Three things look
-  like leftovers and may be experiments: `qwen3-14b-xeon-bench` (CPU-vs-Gaudi
-  benchmark), the `granite-3.2-8b` CPU arm (comparison arm), and `qwen3-235b`
-  (declared, unbacked). Confirm, then act.
+- **Do not delete a "dead" workload without confirming intent.** All three are now
+  confirmed: `qwen3-14b-xeon-bench` is finished (scale to 0), the `granite-3.2-8b`
+  CPU arm is production (promote, do not remove), and `qwen3-235b` is retired
+  (delete the routes and the LiteLLM row). See §10.
 
 ---
 
-## 10. Decisions needed
+## 10. Decisions
 
-1. **Is `qwen3-14b-xeon-bench` finished?** If yes, 0.1 is the single best action on
-   the cluster. If no, give it a deadline and a TTL.
-2. **Is the CPU arm still a comparison, or is it production?** The answer changes
-   whether 2.5 isolates it or promotes it.
-3. **Which router wins** — LiteLLM or `fleet-controller`? Everything in Phase 2
-   depends on this choice.
-4. **Who owns the public-MaaS → racmaas dependency** on the other side? Phase 0.5
-   only records it; someone has to confirm it.
-5. **Is `qwen3-235b` returning?** It is advertised in LiteLLM and has two published
-   routes with nothing behind them.
+Answered 2026-12-03 by the platform owner. Three are settled and change the
+sequence; two remain open and are tracked as blockers, not assumed.
+
+| # | Question | Decision | Consequence |
+|---|---|---|---|
+| 1 | Is `qwen3-14b-xeon-bench` finished? | **Yes — finished.** | 0.1 becomes the first action. Scale to 0 and delete; the 256-core reservation is dead weight. |
+| 2 | CPU arm — comparison or production? | **Production-ish.** Treat as production. | 2.5 resolves to *promote*, not isolate: pinned image, HPA on queue depth, its own SLO. It already serves 48% of traffic. The A/B stays on record as the justification for the CPU tier, not as a reason to keep it informal. |
+| 3 | Which router wins — LiteLLM or `fleet-controller`? | **Open — undecided.** | Do not force the choice. 0.2 (name the callers) and 2.4 (one catalogue) proceed because both are router-agnostic. 2.3 and 4.2 stay blocked until the evidence from 0.2/2.4 is in. |
+| 4 | Who owns the public-MaaS → racmaas dependency? | **Open — owner unknown.** | 0.5 records the dependency so it is no longer unannounced, but the outage risk is not closed. Track as a standing risk until an owner is named. |
+| 5 | Is `qwen3-235b` returning? | **No — retired.** | Delete the two dead routes (`qwen3-235b-direct`, `qwen3-235b-external`) and the LiteLLM model row. This resolves half of RAC-10 and one of the four entries in RAC-13. |
