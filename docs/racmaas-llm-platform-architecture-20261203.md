@@ -530,7 +530,7 @@ coordination. It frees a quarter of the cluster and makes the next phase measura
 | 1.1 | **Pin every serving image by digest**, including `:latest` and `unofficial-*` | 5 | 2 | Reproducible restarts; a repush can no longer change behaviour. |
 | 1.2 | **Fix the duplicate `--served-model-name`** on `ny-08`/`ny-09` | 3 | 1 | Route names become truthful. **Sequenced behind the public catalogue:** it maps `qwen3-14b` → `qwen3-14b-ny-08-direct`, so the public mapping must move in the same change or a published product model breaks (§4, RAC-R2). |
 | 1.3 | **Remove phantom and duplicate LiteLLM model rows** | 2 | 1 | Eliminates known-failing names. |
-| 1.4 | **Add LLM alerting:** queue depth, TTFT p95, 5xx rate, KV-cache saturation, device utilization, `Waiting > 0` | 4 | 1 | Turns 351 metric lines per model into pages. |
+| 1.4 | **Add LLM alerting:** queue depth, TTFT p95, 5xx rate, KV-cache saturation, device utilization, `Waiting > 0`, **+ router wildcard cert expiry** (live cert expires 2027-02-26; it is the only cert for all 24 routes) | 4 | 1 | Turns 351 metric lines per model into pages, and prevents a silent cert expiry from taking all 11 public product models down at once. |
 | 1.5 | **Add `ResourceQuota` + `LimitRange` to `llm-hosting`**, sized after 0.1 | 4 | 2 | Prevents a benchmark from starving the cluster again. |
 | 1.6 | **Taint Gaudi nodes and correct the tolerations** | 3 | 2 | Keeps CPU workloads off accelerator hosts; removes a false signal. |
 | 1.7 | **Replace runtime `pip install` with built, pinned images** | 5 | 2 | Kills the largest supply-chain and cold-start liability. |

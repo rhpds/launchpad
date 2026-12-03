@@ -276,7 +276,7 @@ oc adm drain <node> --dry-run=server   # must report "cannot evict pod as it wou
 | 1.1 | Pin every serving image by digest (`:latest` ×4, `unofficial-*` ×2, `llama-cpp-python:latest`, `whisper-gaudi:latest`) | RAC-04 | High | R1 | 3 |
 | 1.2 | Fix the duplicate `--served-model-name` on `ny-08`/`ny-09` so three deployments stop answering to `qwen3-14b` | RAC-18 | High | R2 | 1 |
 | 1.3 | Remove phantom and duplicate LiteLLM model rows (`qwen3-4b-instruct-2507-cpu`; `qwen3-14b` ×4; `gpt-oss-120b-gaudi` ×3) | RAC-10 | High | R1 | 2 |
-| 1.4 | Add LLM alerting: queue depth, TTFT p95, 5xx rate, KV-cache saturation, device utilization, `Waiting > 0` | RAC-25 | High | R1 | 5 |
+| 1.4 | Add LLM alerting: queue depth, TTFT p95, 5xx rate, KV-cache saturation, device utilization, `Waiting > 0`, router wildcard cert expiry (2027-02-26) | RAC-25 | High | R1 | 5 |
 | 1.5 | Add `ResourceQuota` + `LimitRange` to `llm-hosting`, sized after 0.1 lands | RAC-05 | High | R2 | 3 |
 | 1.6 | Taint the Gaudi nodes and correct the tolerations that reference a nonexistent `habana.ai/gaudi` taint | RAC-22 | High | R2 | 2 |
 | 1.7 | Replace runtime `pip install` with built, pinned images (6 workloads + the CPU arm) | RAC-03 | High | R2 | 8 |
