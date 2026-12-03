@@ -202,6 +202,52 @@
       "priority_class_assigned_to_predictors": false
     }
   },
+  "finding_7_public_maas_dependency": {
+    "question": "Is the public MaaS catalogue a proxy into racmaas, or an independent catalogue?",
+    "method": "GET https://maas-rhdp-frontend.apps.maas.redhatworkshops.io/api/v1/models",
+    "models_total": 20,
+    "models_backed_by_racmaas": 11,
+    "models_local_to_public_cluster": 9,
+    "hostname_resolution": {"maas-rhdp.apps.maas.redhatworkshops.io": "44.253.208.56", "maas-rhdp-frontend.apps.maas.redhatworkshops.io": "44.253.208.56"},
+    "mappings": [
+      {"public": "granite-3-2-8b-instruct-cpu", "racmaas_route": "granite-3-2-8b-instruct-external"},
+      {"public": "microsoft-phi-4", "racmaas_route": "microsoft-phi-4-direct"},
+      {"public": "deepseek-r1-distill-qwen-14b", "racmaas_route": "deepseek-r1-distill-qwen-14b-direct"},
+      {"public": "openai/deepseek-r1-distill-qwen-14b", "racmaas_route": "deepseek-r1-distill-qwen-14b-direct"},
+      {"public": "qwen3-14b", "racmaas_route": "qwen3-14b-ny-08-direct"},
+      {"public": "llama-31-70b-cpu", "racmaas_route": "llama-31-70b-external"},
+      {"public": "qwen36-35b-a3b", "racmaas_route": "qwen36-35b-a3b-external"},
+      {"public": "granite-2b-cpu", "racmaas_route": "granite-2b-cpu-external"},
+      {"public": "granite-4-0-h-tiny-cpu", "racmaas_route": "granite-4-0-h-tiny-external"},
+      {"public": "phi3-mini-cpu", "racmaas_route": "phi3-mini-cpu-external"},
+      {"public": "qwen25-3b-cpu", "racmaas_route": "qwen25-3b-cpu-external"}
+    ],
+    "local_models": ["codellama-7b-instruct", "Docling", "granite-3-2-8b-instruct", "granite-4-0-h-tiny", "granite-guardian-3-1-8b", "Llama-Guard-3-1B", "llama-scout-17b", "nomic-embed-text-v1-5", "qwen38-27b"],
+    "interpretation": "The dependency is not peripheral: 11 of 20 public product models terminate on racmaas, including the two carrying 76% of measured traffic. The '-cpu' suffix is a naming convention for 'remote, on racmaas', not a contract.",
+    "sequencing_constraint": "Public catalogue maps qwen3-14b -> qwen3-14b-ny-08-direct; that route answers to 'qwen3-14b' only because of a second --served-model-name flag. Fixing the flag (1.2) without moving the public mapping breaks a published product model."
+  },
+  "finding_8_allowlist_enforcement": {
+    "question": "Is the route ip_whitelist enforced, or assumed?",
+    "method": "TLS + HTTP from non-allowlisted 162.231.169.136; control route on another cluster",
+    "routes_total": 24,
+    "routes_with_ip_whitelist": 24,
+    "non_allowlisted_result": "TLS handshake completes; connection dropped before any HTTP response (curl 52, http_code 000)",
+    "control_result": "console-openshift-console.apps.maas.redhatworkshops.io -> HTTP 200",
+    "interpretation": "The allowlist is the entire security model and it works as configured: 14 source addresses, no credential. Enforcement is proven; caller identity is not."
+  },
+  "finding_9_benchmark_preflight": {
+    "question": "What would be stranded by deleting qwen3-14b-xeon-bench?",
+    "kind": "bare Deployment (not a KServe InferenceService)",
+    "replicas": 4,
+    "command": "python3 /setup/serve.py",
+    "args": [],
+    "image": "registry.redhat.io/rhaii/vllm-cpu-rhel9@sha256:578e9946e60a14596185937f6a083c1d42f3cff343b18648090b9ac80691d2e0",
+    "route": null,
+    "matching_service_selector": null,
+    "public_catalogue_references": 0,
+    "nodes": ["worker01", "worker02", "worker03", "worker05"],
+    "interpretation": "Deleting the Deployment strands nothing. Pre-flight is clean."
+  },
   "verdict": {
     "venue_placement": "racmaas should not host launchpad lab seats; the blockers are tenancy and separation, not capacity",
     "utilization": "capacity is not scarce; reservations are. The binding constraint is static 1:1 allocation with no elasticity, not demand.",
@@ -218,6 +264,7 @@
     "All cluster reads used a dedicated CA-pinned kubeconfig; the default ~/.kube/config was not modified",
     "Probe requests used STARGATE_LITELLM_API_KEY from the stargate-api pod: 35 one-token requests plus 6 x 64-token A/B requests",
     "Predictor counts come from vLLM access logs within the retained rotation window",
-    "Accelerator utilization comes from habanalabs_utilization scraped into openshift-user-workload-monitoring"
+    "Accelerator utilization comes from habanalabs_utilization scraped into openshift-user-workload-monitoring",
+    "Second pass 2026-12-03: findings 7-9 added from live API/kubectl reads; findings 1-6 unchanged"
   ]
 }

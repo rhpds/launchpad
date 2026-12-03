@@ -69,10 +69,19 @@
       "everything_else": {"cores": 268, "actual_use_top_5_pods_cores": 34}
     },
     "other_namespaces_cores": 52,
-    "benchmark_share_of_cluster_requests": 0.444
+    "benchmark_share_of_cluster_requests": 0.444,
+    "node_headroom": {
+      "method": "sum of container requests per node vs allocatable, 2026-12-03",
+      "worst_cpu_request_node": {"node": "ocp-rac-maas-worker01", "percent": 38.7},
+      "worst_memory_request_node": {"node": "ocp-rac-maas-worker01", "percent": 33.0},
+      "worst_ephemeral_storage_request_node": {"node": "ocp-rac-maas-worker01", "percent": 12.5},
+      "conclusion": "No node is saturated on requests. RAC-15 is waste and hygiene, not an admission blocker."
+    }
   },
   "catalogue_divergence": {
-    "public_maas_model_names": 22,
+    "public_maas_model_names": 20,
+    "public_maas_models_backed_by_racmaas": 11,
+    "public_maas_models_local_to_public_cluster": 9,
     "in_cluster_litellm_model_names": 10,
     "kserve_inferenceservices": 8,
     "litellm_models": ["deepseek-r1-distill-qwen-14b", "gpt-oss-120b-gaudi", "granite-2b-cpu", "llama-31-70b", "microsoft-phi-4", "phi3-mini-cpu", "qwen25-3b-cpu", "qwen3-14b", "qwen3-235b", "qwen3-4b-instruct-2507-cpu"],
@@ -162,6 +171,7 @@
     "No credentials were printed; LiteLLM master key was read in-pod and used only for a local /v1/models call",
     "Route health was measured by comparing each route target Service to its Endpoints",
     "Benchmark dormancy confirmed by pod start time, oc adm top, and zero POST/chat-completions lines in logs",
-    "Traffic and accelerator utilization figures are carried forward from racmaas-attribution-and-ab-20261203.json and were not re-derived here"
+    "Traffic and accelerator utilization figures are carried forward from racmaas-attribution-and-ab-20261203.json and were not re-derived here",
+    "Corrected 2026-12-03: RAC-15 impact (no node above 38.7% CPU-requested) and public catalogue size (20 via API, 11 racmaas-backed)"
   ]
 }

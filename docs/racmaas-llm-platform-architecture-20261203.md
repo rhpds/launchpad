@@ -143,8 +143,9 @@ are tuned and debugged on different engines.
 | `whisper` | Deployment + proxy | 0 + 1 | — | **no** — proxy up, model down |
 | `qwen3-14b-xeon-bench` | Deployment | **4** | CPU | **dormant**, no route |
 
-Three separate catalogues exist and disagree: the public MaaS advertises 22 model
-names, the in-cluster LiteLLM 10, and KServe 8. No layer is the source of truth.
+Three separate catalogues exist and disagree: the public MaaS API returns **20**
+model names (11 of them backed by racmaas, §4), the in-cluster LiteLLM 10, and
+KServe 8. No layer is the source of truth.
 
 ### 3.6 Ingress and routing
 
@@ -319,28 +320,89 @@ them). That is an AAP-side secret-handling question, not a racmaas one.
 
 ## 4. The request path as observed
 
+The public MaaS catalogue is **not a side dependency of racmaas. It is the main
+consumer, and racmaas is most of its product.** Live read of the public catalogue
+(`/api/v1/models`, 20 entries) splits cleanly:
+
+| Backend of the public model | Count |
+|---|---|
+| racmaas `-direct` / `-external` route | **11** |
+| local to the public cluster (`*.svc.cluster.local`) | 9 |
+
+Both MaaS hostnames resolve to `44.253.208.56` — one cluster, two ingresses. So the
+request path is:
+
 ```
-DeepField (infra01)  ─┐
-other tenants        ─┼─►  https://maas-rhdp.apps.maas.redhatworkshops.io   (public MaaS, a different cluster)
-                      │            │  model name translation
-                      │            │  granite-3-2-8b-instruct-cpu → granite-3.2-8b-instruct
-                      │            ▼
-                      └─►  *.apps.ocp-rac-maas.rs-dfw3…  (-external / -direct)
-                                   │  IP allowlist only, no key
-                                   ▼
-                           vLLM / OVMS / llama.cpp
-                                   │
-                                   └── SNAT → 10.131.4.2 (anonymous)
+   public MaaS product catalogue (maas-rhdp…, 44.253.208.56)
+     20 models · 11 of them backed by racmaas
+                    │
+                    │  https://maas-rhdp.apps.maas.redhatworkshops.io
+                    │  model-name translation
+                    │  granite-3-2-8b-instruct-cpu → granite-3.2-8b-instruct
+                    ▼
+   *.apps.ocp-rac-maas.rs-dfw3…  24 routes · 24/24 IP-allowlisted · no key
+                    ▼
+   vLLM / OVMS / llama.cpp
+                    │
+                    └── SNAT → 10.131.4.2 (anonymous)
 ```
 
-Proven by controlled burst, not inference: 15 requests to `granite-3-2-8b-instruct-cpu`
-produced exactly +16 completions on the racmaas granite predictor (baseline 9 → 25);
-15 to `microsoft-phi-4` produced +16 (2 → 18); controls on `granite-4-0-h-tiny`
-and non-`-cpu` `granite-3-2-8b-instruct` produced nothing.
+The eleven racmaas-backed public models:
 
-The public MaaS's own dashboard config labels both models `"Intel Gaudi (rac-maas)"`,
-so the relationship is intended. It is simply not recorded in racmaas, and not
-enforced anywhere.
+| Public model name | racmaas route |
+|---|---|
+| `granite-3-2-8b-instruct-cpu` | `granite-3-2-8b-instruct-external` |
+| `microsoft-phi-4` | `microsoft-phi-4-direct` |
+| `deepseek-r1-distill-qwen-14b` | `deepseek-r1-distill-qwen-14b-direct` |
+| `openai/deepseek-r1-distill-qwen-14b` | same route, second alias |
+| `qwen3-14b` | `qwen3-14b-ny-08-direct` |
+| `llama-31-70b-cpu` | `llama-31-70b-external` |
+| `qwen36-35b-a3b` | `qwen36-35b-a3b-external` |
+| `granite-2b-cpu` | `granite-2b-cpu-external` |
+| `granite-4-0-h-tiny-cpu` | `granite-4-0-h-tiny-external` |
+| `phi3-mini-cpu` | `phi3-mini-cpu-external` |
+| `qwen25-3b-cpu` | `qwen25-3b-cpu-external` |
+
+The other nine (`codellama-7b-instruct`, `Docling`, `granite-3-2-8b-instruct`,
+`granite-4-0-h-tiny`, `granite-guardian-3-1-8b`, `Llama-Guard-3-1B`,
+`llama-scout-17b`, `nomic-embed-text-v1-5`, `qwen38-27b`) run on the public cluster.
+The `-cpu` suffix is the public catalogue's own marker for "this one is remote, on
+racmaas", and it is **applied inconsistently**: `granite-3-2-8b-instruct-cpu` is
+remote while `granite-3-2-8b-instruct` is local, but `microsoft-phi-4`,
+`qwen3-14b` and `qwen36-35b-a3b` are also remote and carry no suffix at all. The
+only thing separating two clusters in the catalogue is a naming habit, and it does
+not hold across the eleven.
+
+**Allowlisting is real, and it is the whole control.** From `162.231.169.136`
+(not on the allowlist) a TLS handshake to a racmaas route completes and the
+connection is dropped before any HTTP response; from the same host the flightpath
+console route returns 200. The 24 routes carry 14 `/32` entries — five singletons
+plus the contiguous block `72.3.134.84`–`72.3.134.92`. So the security model is
+"these source addresses, forever, no credential."
+
+**Attribution, proven by controlled burst rather than inference:** 15 requests to
+`granite-3-2-8b-instruct-cpu` produced exactly +16 completions on the racmaas
+granite predictor (baseline 9 → 25); 15 to `microsoft-phi-4` produced +16 (2 → 18);
+controls on `granite-4-0-h-tiny` and non-`-cpu` `granite-3-2-8b-instruct` produced
+nothing. The public dashboard labels both models `"Intel Gaudi (rac-maas)"`, so
+the relationship is intended — it is simply not recorded on the racmaas side, and
+nothing on racmaas enforces or even describes it.
+
+**What this changes about the plan.** RAC-R2 ("who owns the public-MaaS → racmaas
+dependency") is not a peripheral ownership question. Eleven of twenty public
+product models — including the two that carry 76% of requests — terminate on this
+cluster over unauthenticated routes. Consequences:
+
+- **2.3 is a cross-team change, not a local hardening.** Moving those eleven to an
+  authenticated door needs the public MaaS owners to hold keys and update
+  `apiBase`, or it is a product outage.
+- **1.2 is sequenced behind the public catalogue.** `ny-08`'s second
+  `--served-model-name` currently makes `qwen3-14b-ny-08-direct` answer to
+  `qwen3-14b`. The public catalogue maps `qwen3-14b` → that route. Fixing the flag
+  without updating the public mapping breaks a published product model.
+- **0.2 is now the highest-information action on the list.** Naming the callers
+  tells us whether the 55k/day is the public proxy, DeepField, or something else,
+  and whether the allowlist still matches reality.
 
 ---
 
@@ -370,9 +432,16 @@ Consequences:
 The benchmark alone is 44% of all cluster CPU requests and 49% of `llm-hosting`.
 It has served no requests and holds `ephemeral-storage: 50Gi` × 4.
 
+**It is waste, not a wall.** Measured per node, the worst CPU-requested node is
+worker01 at **38.7%**; worst memory is 33.0%; worst ephemeral-storage is 12.5%.
+Nothing is saturated, and the benchmark is not preventing anything from being
+scheduled. The problem it represents is that a reservation worth 44% of the cluster
+was created by hand, has no quota to check it, and would have sat there forever.
+That is RAC-05 and RAC-01, not capacity.
+
 This is the clearest expression of the platform's problem: **capacity is not scarce,
-reservation is.** A fixed 12-node UPI cluster with no autoscaler cannot absorb a
-dormant 256-core reservation.
+reservation is.** With no autoscaler, nothing reclaims an idle reservation — and
+because reservations are unobserved, nothing notices either.
 
 ---
 
@@ -400,7 +469,7 @@ inefficiency or correctness issue · **S3** hygiene.
 | RAC-08 | S1 | **Attribution impossible.** SNAT to `10.131.4.2`; router logging off; `requester_ip_address` null on all SpendLogs. | router config, LiteLLM DB | Cannot size, charge, rate-limit, or deprecate. Every later decision is guesswork. |
 | RAC-09 | S1 | **The authenticated stack carries no traffic.** LiteLLM serves 10 models with keys; 55,457 daily completions bypass it. | SpendLogs 72/hr health loop; burst test | Two parallel front doors, and the governed one is decorative. |
 | RAC-10 | S2 | **LiteLLM advertises two models with no backend** (`qwen3-235b`, `qwen3-4b-instruct-2507-cpu`) and duplicates two names (`qwen3-14b` ×4, `gpt-oss-120b-gaudi` ×3). | `LiteLLM_ProxyModelTable` | Requests for those names fail; duplicate rows make routing ambiguous. |
-| RAC-11 | S2 | **Three disagreeing catalogues.** Public MaaS 22 names, in-cluster LiteLLM 10, KServe 8. | §3.5 | A rename anywhere silently reroutes traffic. `granite-3-2-8b-instruct-cpu` vs `granite-3-2-8b-instruct` is already two different clusters. |
+| RAC-11 | S2 | **Three disagreeing catalogues.** Public MaaS 20 names (11 racmaas-backed), in-cluster LiteLLM 10, KServe 8. | §3.5 | A rename anywhere silently reroutes traffic. `granite-3-2-8b-instruct-cpu` vs `granite-3-2-8b-instruct` is already two different clusters. |
 
 ### Routing
 
@@ -414,7 +483,7 @@ inefficiency or correctness issue · **S3** hygiene.
 
 | ID | Sev | Defect | Evidence | Impact |
 |---|---|---|---|---|
-| RAC-15 | S1 | **256 cores reserved by a dormant benchmark.** `qwen3-14b-xeon-bench`, 4 × 64c, 5 millicores used, 0 requests served, running since 2026-12-01. | pods, `adm top`, logs | 44% of cluster CPU requests buy nothing; blocks any new reservation. |
+| RAC-15 | S1 | **256 cores reserved by a dormant benchmark.** `qwen3-14b-xeon-bench`, 4 × 64c, 5 millicores used, 0 requests served, running since 2026-12-01. | pods, `adm top`, logs | 44% of cluster CPU requests buy nothing, and no quota prevents the next one. It does **not** block a new reservation — the worst node is 38.7% CPU-requested (§5) — so removing it is hygiene and headroom, not admission relief. |
 | RAC-16 | S1 | **All live InferenceServices are `min == max`.** HPAs target CPU 60–80%. | IS/HPA specs | No elasticity, no scale-to-zero. 22 of 24 devices idle beside 2. |
 | RAC-17 | S2 | **qwen3-14b family holds 16 of 24 devices**, TP4 each, two replicas co-located on worker07. | §5 | Over-provisioned by ~4×; the largest single accelerator reservation. |
 | RAC-18 | S2 | **`ny-08` and `ny-09` pass two `--served-model-name` flags;** last wins (`qwen3-14b`). Three deployments answer to one name. | Deployment args | Route names lie about what is served; routing is unpredictable. |
@@ -444,11 +513,11 @@ sequenced so that no later step depends on an unproven earlier one.
 
 | # | Action | Value | Risk | Effect |
 |---|---|---|---|---|
-| 0.1 | **Scale `qwen3-14b-xeon-bench` to 0** (benchmark confirmed complete, §10) | 5 | 1 | Frees **256 cores** — 44% of cluster requests. One `oc scale`, fully reversible. |
-| 0.2 | **Enable router access logging for 24h**, then disable | 5 | 1 | Names the 14 allowlisted callers for the first time. Time-boxed, no behaviour change. |
+| 0.1 | **Scale `qwen3-14b-xeon-bench` to 0** (benchmark confirmed complete, §10) | 5 | 1 | Frees **256 cores** — 44% of cluster requests. One `oc scale`, fully reversible. Pre-flight clean: bare Deployment, no Route, no matching Service, no catalogue reference. |
+| 0.2 | **Enable router access logging for 24h**, then disable | 5 | 1 | Names the 14 allowlisted callers for the first time. Time-boxed, no behaviour change. Highest-information hour on the plan. |
 | 0.3 | **Set `haproxy.router.openshift.io/timeout=300s`** on the 21 default routes | 4 | 1 | Removes truncation on long generations and streams. |
 | 0.4 | **Delete the dead routes** — `qwen3-235b-direct` + `qwen3-235b-external` (retired, §10); scale up or delete `gpt-oss-120b-direct` + `whisper-gaudi` | 3 | 1 | Removes published 503s and catalog confusion. |
-| 0.5 | **Record the public-MaaS → racmaas dependency** in the change record | 4 | 1 | Converts an unannounced outage risk into a known one. Documentation only. |
+| 0.5 | **Record the public-MaaS → racmaas dependency** in the change record | 5 | 1 | Converts an unannounced outage risk into a known one. Now scoped: 11 of 20 public models terminate here, including both hot models. Documentation only. |
 | 0.6 | **Write a PDB for `granite-3.2-8b` and `microsoft-phi-4`** | 3 | 1 | Stops a drain from taking the two hot models down at once. |
 
 Phase 0 requires no image change, no restart of a serving pod, and no client
@@ -459,7 +528,7 @@ coordination. It frees a quarter of the cluster and makes the next phase measura
 | # | Action | Value | Risk | Effect |
 |---|---|---|---|---|
 | 1.1 | **Pin every serving image by digest**, including `:latest` and `unofficial-*` | 5 | 2 | Reproducible restarts; a repush can no longer change behaviour. |
-| 1.2 | **Fix the duplicate `--served-model-name`** on `ny-08`/`ny-09` | 3 | 1 | Route names become truthful. |
+| 1.2 | **Fix the duplicate `--served-model-name`** on `ny-08`/`ny-09` | 3 | 1 | Route names become truthful. **Sequenced behind the public catalogue:** it maps `qwen3-14b` → `qwen3-14b-ny-08-direct`, so the public mapping must move in the same change or a published product model breaks (§4, RAC-R2). |
 | 1.3 | **Remove phantom and duplicate LiteLLM model rows** | 2 | 1 | Eliminates known-failing names. |
 | 1.4 | **Add LLM alerting:** queue depth, TTFT p95, 5xx rate, KV-cache saturation, device utilization, `Waiting > 0` | 4 | 1 | Turns 351 metric lines per model into pages. |
 | 1.5 | **Add `ResourceQuota` + `LimitRange` to `llm-hosting`**, sized after 0.1 | 4 | 2 | Prevents a benchmark from starving the cluster again. |
@@ -590,3 +659,29 @@ sequence; two remain open and are tracked as blockers, not assumed.
 | 3 | Which router wins — LiteLLM or `fleet-controller`? | **Open — undecided.** | Do not force the choice. 0.2 (name the callers) and 2.4 (one catalogue) proceed because both are router-agnostic. 2.3 and 4.2 stay blocked until the evidence from 0.2/2.4 is in. |
 | 4 | Who owns the public-MaaS → racmaas dependency? | **Open — owner unknown.** | 0.5 records the dependency so it is no longer unannounced, but the outage risk is not closed. Track as a standing risk until an owner is named. |
 | 5 | Is `qwen3-235b` returning? | **No — retired.** | Delete the two dead routes (`qwen3-235b-direct`, `qwen3-235b-external`) and the LiteLLM model row. This resolves half of RAC-10 and one of the four entries in RAC-13. |
+
+---
+
+## 11. Open questions, and what would close each one
+
+Everything above is observed. This section is the opposite: the things that are
+still inference, with the cheapest observation that would settle them. None of
+these block Phase 0.
+
+| # | Question | Why it matters | Closes by |
+|---|---|---|---|
+| Q1 | **Who owns racmaas?** `llm-hosting` has no owner/team/contact annotation; it was created with `oc apply`. No runbook, no on-call, no SLO. | Every action in §7 is currently unowned. An unowned cluster is how RAC-01 and RAC-15 happen. | Naming a team and an escalation path. Not an observation — a decision. |
+| Q2 | **Is the 55,457/day the public MaaS proxy, DeepField, or something else?** The burst test proves *a* path exists from DeepField; it does not size the split. | Decides whether 2.3 needs one stakeholder or three, and whether the allowlist is still accurate. | Action 0.2 (24 h of router logs). This is the single highest-information hour on the plan. |
+| Q3 | **What are the 14 allowlisted `/32`s, organisationally?** One contiguous nine-address block (`72.3.134.84`–`72.3.134.92`) looks like a single egress pool; the five singletons have no evident relation to it. That is a shape, not an identification. | If half the list is stale, the allowlist is both the security model and a false one. | 0.2 logs, then reverse lookup / ask the public-MaaS owner. |
+| Q4 | **Who owns the public MaaS catalogue, and are the 11 racmaas mappings intentional?** The dashboard labels them "Intel Gaudi (rac-maas)", so it looks deliberate — but no change record, contract, or ticket connects the two clusters. | This is the RAC-R2 owner question. Until answered, 2.3 cannot be scheduled and the dependency cannot be announced. | A named owner on the public MaaS side. Decision. |
+| Q5 | **Why does `qwen3-14b` map to `ny-08` rather than the plain `qwen3-14b` route?** And why are there three identical qwen3-14b deployments? | Blocks 1.2 and 2.2: collapsing deployments requires knowing which route a published product depends on. | Read the public MaaS change history / ask Q4's owner. |
+| Q6 | **Who consumes the LiteLLM stack in `maas-rhdp-dev`?** Five proxies, Postgres, Redis, frontend and backend, 10 model rows, and a flat 72 requests/hour health loop. | If the answer is "AAP-issued keys that nobody uses", 2.4 is a deletion, not a consolidation. | Query `LiteLLM_VerificationToken` for last-used timestamps, then 0.2. |
+| Q7 | **What is the upgrade path, and does the Gaudi stack survive it?** Cluster is 4.18.36 on `stable-4.18`, both MCPs `Updated=True`/`Degraded=False`. Habana driver/operator compatibility with 4.19+ was not tested. | The cluster is healthy today. A platform with no owner also has no upgrade window, and accelerator drivers are the usual casualty. | Confirm supported OCP versions for the Gaudi operator + device plugin; name a window owner. |
+| Q8 | **How does traffic actually get from the public cluster to these routes — internet, or private interconnect?** Both clusters are in DFW3, but the route resolves to `72.32.12.124` and the allowlist holds public ranges. | Latency, egress cost, and whether the allowlist can be narrowed to a private path. | Trace one request end to end with 0.2 enabled; check peering. |
+| Q9 | **Who renews `*.apps.ocp-rac-maas…`?** Live cert expires **2027-02-26**; it is the router's default wildcard, not a managed certificate. | A silent expiry would take all 11 public product models down at once. | Identify cert management (cert-manager vs manual) and add an expiry alert. |
+
+Two wording corrections are folded into this revision, both from re-measurement on
+2026-12-03: RAC-15 previously said the benchmark "blocks any new reservation"
+(it does not — no node exceeds 38.7% CPU-requested), and §4 previously drew public
+MaaS as a generic tenant feeding racmaas (it is the publisher of 11 of the 20
+models on it).

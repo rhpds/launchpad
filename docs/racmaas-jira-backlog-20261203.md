@@ -84,13 +84,22 @@ without restarting a single model.
 5 millicores used, 0 requests served since `2026-12-01T02:25:36Z`. 256 cores =
 44% of cluster CPU requests, 49% of `llm-hosting`.
 
+**Pre-flight (done 2026-12-03).** It is a bare `Deployment`, not a KServe
+`InferenceService`; `args` is empty (entrypoint `python3 /setup/serve.py`); it has
+no Route; no Service selector matches its pod labels; and the public MaaS catalogue
+contains zero references to `xeon-bench`. Pods sit on worker01, worker02, worker03,
+worker05. Deleting it strands nothing. Note: freeing it is **not** an admission
+fix — no node exceeds 38.7% CPU-requested — so do not expect a scheduling failure
+to disappear as a result.
+
 **Acceptance criteria**
 
 - [ ] `oc get deploy -n llm-hosting qwen3-14b-xeon-bench -o jsonpath='{.spec.replicas}'` returns `0`, then the Deployment is deleted.
+- [ ] The manifest is saved to the change record before deletion (`oc get deploy -o yaml`).
 - [ ] Cluster CPU requested falls by ~256 cores (was 576,131m).
 - [ ] `llm-hosting` CPU requested falls by ~256 cores (was 524c).
 - [ ] No other pod in `llm-hosting` restarts as a result (`restartCount` unchanged).
-- [ ] Any Service/Route/IS that pointed at it is removed in the same change.
+- [ ] The pre-flight is repeated at execution time: no Route, no matching Service selector, no public-catalogue reference. If any is now true, stop and re-scope.
 
 **Verification**
 
@@ -214,15 +223,20 @@ done
 | Decision | §10 #4 — owner open |
 
 **Context.** `maas-rhdp.apps.maas.redhatworkshops.io` resolves to `44.253.208.56`
-(IBM dal12) — a *different* cluster — but the model-name path `granite-3-2-8b-instruct-cpu`
-→ `granite-3.2-8b-instruct` → `granite-3-2-8b-instruct-external` lands on racmaas.
-The public catalogue is a superset; the dependency is real and undocumented.
+(IBM dal12) — a *different* cluster — but the dependency is far larger than one
+model. The public catalogue's `/api/v1/models` exposes **20 models, 11 of which
+have a racmaas `-direct`/`-external` route as their backend**; the remaining 9 are
+local to the public cluster. The two that carry 76% of racmaas traffic
+(`granite-3-2-8b-instruct-cpu`, `microsoft-phi-4`) are both in that eleven.
+Allowlisting is enforced (off-list TLS completes, then the connection is dropped
+before HTTP), so the allowlist is the entire contract between the two clusters.
 
 **Acceptance criteria**
 
 - [ ] The dependency is written into the change record and the architecture doc's request-path section.
-- [ ] The model-name mapping (public name → racmaas name) is captured explicitly, because the mismatch is the trap.
-- [ ] An owner is requested; if none is named, a **standing risk** is opened with no close date (see §7).
+- [ ] **All eleven** public-name → racmaas-route mappings are enumerated, not just `granite-3-2-8b-instruct-cpu`. The `-cpu` suffix marks remote-on-racmaas for the granite family but is **not applied consistently** (`microsoft-phi-4`, `qwen3-14b`, `qwen36-35b-a3b` are remote with no suffix), so the mapping cannot be inferred from names.
+- [ ] The `qwen3-14b` → `qwen3-14b-ny-08-direct` mapping is called out as a sequencing constraint on 1.2, because that route's second `--served-model-name` is what makes the published name resolve.
+- [ ] An owner is requested; if none is named, a **standing risk** is opened with no close date (see §9).
 - [ ] No claim is made that the risk is mitigated — it is recorded, not fixed.
 
 ---
@@ -270,6 +284,14 @@ oc adm drain <node> --dry-run=server   # must report "cannot evict pod as it wou
 **Phase 1 stories that need a change window (R2):** 1.2, 1.5, 1.6, 1.7. Everything
 else is a config apply with no serving restart.
 
+**1.2 is gated by the public catalogue (new, 2026-12-03).** `ny-08`'s duplicate
+`--served-model-name` is not only a hygiene bug: the public MaaS catalogue maps
+`qwen3-14b` → `qwen3-14b-ny-08-direct`, and that route answers to `qwen3-14b` only
+because of the second flag. Removing the flag without moving the public mapping
+breaks a published product model. Sequence: agree the public mapping change with
+the public-MaaS owner (0.5/RAC-R2) → change both in one window → verify via the
+public catalogue, not the route. Do **not** ship 1.2 alone.
+
 **1.5 depends on 0.1.** A quota sized before the benchmark is removed would either
 be violated immediately or be too loose to mean anything. Do not start 1.5 until
 0.1 is closed.
@@ -287,7 +309,7 @@ least protected, and §10 #2 makes it production.
 | 2.1 | Elasticity: `minReplicas: 0` for tail models, one warm `microsoft-phi-4`, autoscale on **queue depth / concurrent requests**, not CPU | RAC-16 | High | R3 | 8 |
 | 2.2 | Right-size `qwen3-14b` TP 4→2 (or 1) and collapse the three identical deployments into one | RAC-17 | High | R3 | 5 |
 | 2.3 | **Single authenticated door:** route all `-external`/`-direct` traffic through one router; retire raw unauthenticated access | RAC-07, RAC-08, RAC-09 | High | R3 | 13 |
-| 2.4 | Consolidate the two stacks into one control plane with one catalogue (22 vs 10 vs 8) | RAC-11 | High | R3 | 8 |
+| 2.4 | Consolidate the two stacks into one control plane with one catalogue (20 vs 10 vs 8) | RAC-11 | High | R3 | 8 |
 | 2.5 | **Promote the CPU arm to a defined production tier:** pinned image, HPA on queue depth, own SLO | RAC-20 | High | R3 | 5 |
 
 **2.3 and 2.4 are router-agnostic in their first half.** Catalogue
@@ -391,9 +413,10 @@ close date until the decision is made.
 | Risk | Question | Blocks | Mitigation while open |
 |---|---|---|---|
 | `RAC-R1` | Which router wins — LiteLLM or `fleet-controller`? | 2.3 cutover, 4.2 | Do 0.2 and 2.4's catalogue half; both are router-agnostic. |
-| `RAC-R2` | Who owns the public-MaaS → racmaas dependency? | 0.5's "closed" state | Record it (0.5), do not pretend it is mitigated. |
+| `RAC-R2` | Who owns the public-MaaS → racmaas dependency? | 0.5's "closed" state, **1.2**, **2.3** | Record it (0.5), do not pretend it is mitigated. Scope raised 2026-12-03: 11 of 20 public models — including the two carrying 76% of requests — terminate on racmaas over unauthenticated routes. 1.2 must move with the public `qwen3-14b` mapping; 2.3 needs this owner's agreement or it is a product outage. |
+| `RAC-R3` | Who owns racmaas itself (team, on-call, SLO, upgrade window)? | Every Phase 1–3 story has an approver; Q7 (OCP/Gaudi upgrade path) | None. This is the root cause of RAC-01 and RAC-15 being possible. Escalate to whoever owns `ocp-rac-maas` capacity. |
 
-Both are decision-shaped, not work-shaped. A `Spike` with a hard review date is
+All three are decision-shaped, not work-shaped. A `Spike` with a hard review date is
 the right Jira type if the board supports one; otherwise a risk with an owner
 field left empty is honest.
 
