@@ -132,3 +132,9 @@ The venue answer changes only if all of these become true:
 
 At that point a second cluster is the simpler option, which is why the answer stays
 "no".
+
+## See also
+
+The full platform review — architecture layer by layer, a 26-item defect register,
+and a value/risk-ordered remediation plan — is in
+`docs/racmaas-llm-platform-architecture-20261203.md`.
