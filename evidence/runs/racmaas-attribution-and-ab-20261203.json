@@ -1,0 +1,270 @@
+{
+  "schema": "launchpad.redhat.com/racmaas-venue-finding/v1",
+  "record_id": "racmaas-attribution-and-ab-20261203",
+  "observed_at": "2026-12-03T18:15:00Z",
+  "observed_window": "2026-12-03T17:38:00Z/2026-12-03T18:15:00Z",
+  "scope": "venue placement and utilization of ocp-rac-maas; not a launchpad release record",
+  "cluster": {
+    "name": "ocp-rac-maas",
+    "api": "https://api.ocp-rac-maas.rs-dfw3.infra.demo.redhat.com:6443",
+    "openshift_version": "4.18.36",
+    "nodes_total": 12,
+    "workers": 9,
+    "allocatable_workers": {
+      "cpu_cores": 2363.5,
+      "memory_mib": 9607386,
+      "pods": 2250
+    },
+    "placement": "UPI bare metal, no Machines/MachineSets, no ClusterAutoscaler, fixed capacity",
+    "storage": {
+      "storage_classes": ["local-sc"],
+      "provisioner": "kubernetes.io/no-provisioner",
+      "persistent_volumes": 30,
+      "persistent_volume_claims": 18,
+      "dynamic_provisioning": false
+    },
+    "image_registry": "managementState=Removed, no default-route"
+  },
+  "finding_1_attribution": {
+    "claim": "DeepField-driven traffic reaches racmaas indirectly, through the public MaaS proxy; racmaas is a backend of that proxy and nothing on infra01 names racmaas directly.",
+    "chain": [
+      "DeepField (infra01, namespace deepfield / deepfield-multimodal)",
+      "https://maas-rhdp.apps.maas.redhatworkshops.io/v1/chat/completions",
+      "ocp-rac-maas llm-hosting -external / -direct routes"
+    ],
+    "evidence": [
+      {
+        "kind": "configuration",
+        "observation": "deepfield-backend CASCADE_LLM_MODEL=granite-3-2-8b-instruct-cpu; deepfield-multimodal LITELLM_MODEL_MICRO and LITELLM_MODEL_MACRO both granite-3-2-8b-instruct-cpu; BOOTSTRAP_MODEL=qwen3-235b"
+      },
+      {
+        "kind": "configuration",
+        "observation": "triforce/litellm MAAS_API_BASE and GPU_API_BASE both https://maas-rhdp.apps.maas.redhatworkshops.io/v1; stargate-api STARGATE_LITELLM_URL same host"
+      },
+      {
+        "kind": "configuration",
+        "observation": "rhdp-maas-dashboard/maas-dashboard-script maps 'granite-3-2-8b-instruct-cpu' and 'microsoft-phi-4' to the label 'Intel Gaudi (rac-maas)'"
+      },
+      {
+        "kind": "negative_search",
+        "observation": "no Deployment, StatefulSet, DaemonSet, CronJob, Job or ConfigMap on infra01 references rac-maas, rs-dfw3 or 72.32.12.12x; only rhdp-maas-dashboard and rhdp-monitoring-dashboard read racmaas, and only for monitoring"
+      },
+      {
+        "kind": "controlled_burst",
+        "model_tested": "granite-3-2-8b-instruct-cpu",
+        "requests_sent": 15,
+        "racmaas_counter": "POST /v1/chat/completions on granite-3.2-8b-instruct-predictor-654f798499-lnfxp",
+        "baseline_20s": 9,
+        "observed_20s_after_burst": 25,
+        "delta": 16,
+        "verdict": "MATCHED"
+      },
+      {
+        "kind": "controlled_burst",
+        "model_tested": "microsoft-phi-4",
+        "requests_sent": 15,
+        "racmaas_counter": "POST /v1/chat/completions on microsoft-phi-4-predictor-7fcf866bff-vk8l9",
+        "baseline_20s": 2,
+        "observed_20s_after_burst": 18,
+        "delta": 16,
+        "verdict": "MATCHED"
+      },
+      {
+        "kind": "negative_control",
+        "model_tested": "granite-4-0-h-tiny",
+        "requests_sent": 1,
+        "racmaas_counter": "granite-4.0-h-tiny-predictor-5786fd779d-r5qvj",
+        "observed": 0,
+        "verdict": "NOT_PROXIED"
+      },
+      {
+        "kind": "negative_control",
+        "model_tested": "granite-3-2-8b-instruct",
+        "requests_sent": 15,
+        "racmaas_counter": "granite-3.2-8b-instruct-predictor-654f798499-lnfxp",
+        "baseline_20s": 11,
+        "observed_20s_after_burst": 8,
+        "delta": 0,
+        "verdict": "NOT_PROXIED"
+      }
+    ],
+    "consequence": "racmaas is a load-bearing backend for a public MaaS product path. Nothing in racmaas change control records that dependency."
+  },
+  "finding_2_request_volume": {
+    "window": "24h ending 2026-12-03T17:38Z",
+    "direct_chat_completions_total": 55457,
+    "by_model": {
+      "granite-3.2-8b-instruct": 26567,
+      "microsoft-phi-4": 15623,
+      "deepseek-r1-distill-qwen-14b": 2196,
+      "granite-2b-cpu": 2012,
+      "phi3-mini-cpu": 1648,
+      "qwen3-14b-ny-08": 1609,
+      "qwen3-14b-ny-09": 1575,
+      "qwen25-3b-cpu": 1554,
+      "qwen3-14b": 1774,
+      "qwen36-35b-a3b": 305,
+      "granite-4.0-h-tiny": 195
+    },
+    "shape": "flat around the clock, no diurnal curve; granite-3.2-8b 741-1337/hour, microsoft-phi-4 507-876/hour. Consistent with automation, not interactive use.",
+    "client_identity": "all requests observed at the predictors originate from 10.131.4.2, which is ocp-rac-maas-worker06's OVN masquerade address (node-subnets 10.131.4.0/23, node-id 13). Client IPs are destroyed by ingress SNAT; no caller can be named from inside the cluster."
+  },
+  "finding_3_ledger_blind": {
+    "claim": "The in-cluster LiteLLM is not in the path for real traffic and records only its own health loop.",
+    "spend_log_rows_24h": 1700,
+    "spend_log_rows_per_hour": "flat 72",
+    "spend_log_tokens_24h": 152376,
+    "tokens_per_row": "~90",
+    "requester_ip_address": "null on every row",
+    "distinct_api_keys_last_30d": 2,
+    "virtual_keys_total": 13,
+    "virtual_keys_with_nonzero_spend": 0,
+    "keys_matching_launchpad_prefix": 0,
+    "keys_matching_jkershaw": 0
+  },
+  "finding_4_accelerator_utilization": {
+    "gaudi_devices": 24,
+    "gaudi_requested": 24,
+    "utilization_7d_avg_pct": 2.4130434015098383,
+    "utilization_24h_avg_pct": 2.7893689508288677,
+    "utilization_7d_peak_pct": 95,
+    "devices_above_zero_now": 2,
+    "device_memory_held_pct": 87.6,
+    "driven_by": "microsoft-phi-4 at ~35% on 2 devices; all other accelerator deployments at 0%",
+    "autoscaling": "every accelerator InferenceService is minReplicas == maxReplicas; HPAs target CPU at 60-80%, a signal that does not describe accelerator inference"
+  },
+  "finding_5_cpu_control_arm": {
+    "claim": "The granite CPU deployment is a deliberate CPU-vs-accelerator comparison arm that has since become the cluster's largest single consumer and a production dependency.",
+    "deployment": "llm-hosting/granite-3.2-8b-instruct-predictor",
+    "node": "ocp-rac-maas-worker03",
+    "runtime": "ubi9/python-311:latest with pip install torch==2.11.0+cpu and vllm-cpu==0.23.0 executed at container start",
+    "vllm_flags": "--max-model-len 4096 --max-num-batched-tokens 256 --dtype bfloat16",
+    "requests": {"cpu": "32", "memory": "16Gi"},
+    "limits": {"cpu": "128", "memory": "64Gi"},
+    "replicas": 1,
+    "engine_observation": {
+      "running_reqs": "0-2",
+      "waiting_reqs": 0,
+      "avg_prompt_throughput_tokens_s": "88.7-272.9",
+      "avg_generation_throughput_tokens_s": "0.8-2.7",
+      "prefix_cache_hit_rate_pct": "72.7-73.4"
+    },
+    "ab_measurement": {
+      "method": "same prompt, max_tokens=64, temperature=0, three repetitions per arm, through the same public MaaS front door",
+      "cpu_arm": {
+        "model": "granite-3-2-8b-instruct-cpu",
+        "wall_seconds": [7.685174, 8.072218, 6.897793],
+        "effective_tokens_per_s": 8.5
+      },
+      "other_arm": {
+        "model": "granite-3-2-8b-instruct",
+        "wall_seconds": [1.744559, 1.745451, 1.792054],
+        "effective_tokens_per_s": 36.0
+      },
+      "ratio": 4.3,
+      "interpretation": "4.3x is a weak accelerator return for an 8B model on Gaudi and should not be read as the hardware ceiling; the comparison is confounded (see confounders)."
+    },
+    "confounders": [
+      "--max-num-batched-tokens 256 caps CPU batching",
+      "72.7-73.4% prefix cache hit rate flatters both arms",
+      "requests cpu=32 but limits cpu=128, so the baseline core count is not fixed",
+      "image installs torch and vllm-cpu from PyPI at container start; the arm is not reproducible",
+      "the two arms may differ in quantisation and in serving stack"
+    ],
+    "unintended_consequence": "DeepField's cascade model name resolves to this comparison arm, making it production. A benchmark, a cost comparison and a live dependency are stacked on one Deployment."
+  },
+  "finding_6_reservation_vs_use": {
+    "claim": "The cluster is full by reservation and empty by use, and the reservation is almost entirely one namespace.",
+    "cpu_requested_workers_m": 576131,
+    "cpu_requested_fraction_of_allocatable": 0.244,
+    "memory_requested_fraction_of_allocatable": 0.167,
+    "running_pods": 424,
+    "requests_by_namespace_cpu_cores": {
+      "llm-hosting": 524,
+      "redhat-ods-applications": 6,
+      "maas-rhdp-dev": 4,
+      "rac-qwen3-cpu-pilot": 4,
+      "openshift-kni-infra": 3
+    },
+    "actual_use_top_pods_millicores": {
+      "granite-3.2-8b-instruct-predictor": 16462,
+      "microsoft-phi-4-predictor": 5323,
+      "qwen3-14b-ny-08-predictor": 4100,
+      "qwen3-14b-ny-09-predictor": 4005,
+      "qwen3-14b-predictor": 4003
+    },
+    "governance_inventory": {
+      "resource_quotas": 2,
+      "limit_ranges": 0,
+      "priority_classes": 9,
+      "pod_disruption_budgets": 21,
+      "network_policies": 34,
+      "priority_class_assigned_to_predictors": false
+    }
+  },
+  "finding_7_public_maas_dependency": {
+    "question": "Is the public MaaS catalogue a proxy into racmaas, or an independent catalogue?",
+    "method": "GET https://maas-rhdp-frontend.apps.maas.redhatworkshops.io/api/v1/models",
+    "models_total": 20,
+    "models_backed_by_racmaas": 11,
+    "models_local_to_public_cluster": 9,
+    "hostname_resolution": {"maas-rhdp.apps.maas.redhatworkshops.io": "44.253.208.56", "maas-rhdp-frontend.apps.maas.redhatworkshops.io": "44.253.208.56"},
+    "mappings": [
+      {"public": "granite-3-2-8b-instruct-cpu", "racmaas_route": "granite-3-2-8b-instruct-external"},
+      {"public": "microsoft-phi-4", "racmaas_route": "microsoft-phi-4-direct"},
+      {"public": "deepseek-r1-distill-qwen-14b", "racmaas_route": "deepseek-r1-distill-qwen-14b-direct"},
+      {"public": "openai/deepseek-r1-distill-qwen-14b", "racmaas_route": "deepseek-r1-distill-qwen-14b-direct"},
+      {"public": "qwen3-14b", "racmaas_route": "qwen3-14b-ny-08-direct"},
+      {"public": "llama-31-70b-cpu", "racmaas_route": "llama-31-70b-external"},
+      {"public": "qwen36-35b-a3b", "racmaas_route": "qwen36-35b-a3b-external"},
+      {"public": "granite-2b-cpu", "racmaas_route": "granite-2b-cpu-external"},
+      {"public": "granite-4-0-h-tiny-cpu", "racmaas_route": "granite-4-0-h-tiny-external"},
+      {"public": "phi3-mini-cpu", "racmaas_route": "phi3-mini-cpu-external"},
+      {"public": "qwen25-3b-cpu", "racmaas_route": "qwen25-3b-cpu-external"}
+    ],
+    "local_models": ["codellama-7b-instruct", "Docling", "granite-3-2-8b-instruct", "granite-4-0-h-tiny", "granite-guardian-3-1-8b", "Llama-Guard-3-1B", "llama-scout-17b", "nomic-embed-text-v1-5", "qwen38-27b"],
+    "interpretation": "The dependency is not peripheral: 11 of 20 public product models terminate on racmaas, including the two carrying 76% of measured traffic. The '-cpu' suffix is a naming convention for 'remote, on racmaas', not a contract.",
+    "sequencing_constraint": "Public catalogue maps qwen3-14b -> qwen3-14b-ny-08-direct; that route answers to 'qwen3-14b' only because of a second --served-model-name flag. Fixing the flag (1.2) without moving the public mapping breaks a published product model."
+  },
+  "finding_8_allowlist_enforcement": {
+    "question": "Is the route ip_whitelist enforced, or assumed?",
+    "method": "TLS + HTTP from non-allowlisted 162.231.169.136; control route on another cluster",
+    "routes_total": 24,
+    "routes_with_ip_whitelist": 24,
+    "non_allowlisted_result": "TLS handshake completes; connection dropped before any HTTP response (curl 52, http_code 000)",
+    "control_result": "console-openshift-console.apps.maas.redhatworkshops.io -> HTTP 200",
+    "interpretation": "The allowlist is the entire security model and it works as configured: 14 source addresses, no credential. Enforcement is proven; caller identity is not."
+  },
+  "finding_9_benchmark_preflight": {
+    "question": "What would be stranded by deleting qwen3-14b-xeon-bench?",
+    "kind": "bare Deployment (not a KServe InferenceService)",
+    "replicas": 4,
+    "command": "python3 /setup/serve.py",
+    "args": [],
+    "image": "registry.redhat.io/rhaii/vllm-cpu-rhel9@sha256:578e9946e60a14596185937f6a083c1d42f3cff343b18648090b9ac80691d2e0",
+    "route": null,
+    "matching_service_selector": null,
+    "public_catalogue_references": 0,
+    "nodes": ["worker01", "worker02", "worker03", "worker05"],
+    "interpretation": "Deleting the Deployment strands nothing. Pre-flight is clean."
+  },
+  "verdict": {
+    "venue_placement": "racmaas should not host launchpad lab seats; the blockers are tenancy and separation, not capacity",
+    "utilization": "capacity is not scarce; reservations are. The binding constraint is static 1:1 allocation with no elasticity, not demand.",
+    "labs_are_not_the_lever": "lab seats are few and far between and contribute no measurable load; utilization must come from product, eval and batch demand, or from reclaiming reservation"
+  },
+  "reopen_conditions": [
+    "racmaas gains a dedicated tainted node pool, its own Argo instance, a dynamic StorageClass and a namespace pool",
+    "accelerator deployments move from min==max to scale-to-zero with queue-depth or concurrency autoscaling",
+    "the public MaaS to racmaas dependency is recorded and load-tested as a production path",
+    "the CPU comparison arm is either isolated from production or promoted deliberately with a pinned image",
+    "LiteLLM becomes the only ingress path so per-caller attribution exists"
+  ],
+  "method_notes": [
+    "All cluster reads used a dedicated CA-pinned kubeconfig; the default ~/.kube/config was not modified",
+    "Probe requests used STARGATE_LITELLM_API_KEY from the stargate-api pod: 35 one-token requests plus 6 x 64-token A/B requests",
+    "Predictor counts come from vLLM access logs within the retained rotation window",
+    "Accelerator utilization comes from habanalabs_utilization scraped into openshift-user-workload-monitoring",
+    "Second pass 2026-12-03: findings 7-9 added from live API/kubectl reads; findings 1-6 unchanged"
+  ]
+}
