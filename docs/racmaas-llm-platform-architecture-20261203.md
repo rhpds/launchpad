@@ -1,0 +1,520 @@
+# racmaas LLM platform — architecture review, defect register, and remediation plan
+
+Status: observed 2026-12-03. Cluster `ocp-rac-maas` (`rs-dfw3`). infra01 is out
+of scope. Evidence: `evidence/runs/racmaas-llm-architecture-20261203.json`.
+
+This document answers three questions in order:
+
+1. **What is actually built** — layer by layer, from node firmware to the published
+   HTTP surface.
+2. **What is wrong with it** — a numbered register, each item tied to an observation.
+3. **What to change first** — ordered by value delivered per unit of risk taken.
+
+It does not revisit lab-seat placement. That answer is settled and recorded in
+`docs/racmaas-venue-utilization-20261203.md`: racmaas is a product inference
+backend, not a lab host.
+
+---
+
+## 1. Verdict in one page
+
+The cluster has good raw ingredients — 24 Gaudi 3 devices, 2,363 cores, a working
+KServe/vLLM stack, and a labelled and operating accelerator driver chain. It is not
+a weak cluster. It is an **unmanaged** one.
+
+Five facts describe almost every defect below:
+
+| Fact | Consequence |
+|---|---|
+| **No LLM object is managed by GitOps.** 24 Argo Applications exist; none targets `llm-hosting`, `maas-rhdp-dev`, `fleet-llm-d`, or `habana-ai`. Objects carry `last-applied-configuration`. | No drift detection, no rollback, no review, no reproducibility. Every fix is a hand edit. |
+| **256 of 524 reserved cores in `llm-hosting` belong to one dormant benchmark** (`qwen3-14b-xeon-bench`, 4 × 64c, 5 millicores used, 0 requests served). | 44% of all cluster CPU requests buy nothing. |
+| **The authenticated path is not the traffic path.** LiteLLM (`maas-rhdp-dev`) has keys, spend tracking, routing and 10 model names; 55,457 daily completions bypass it entirely over unauthenticated, IP-whitelisted routes. | No caller can be named, sized, charged, rate-limited or deprecated. |
+| **All accelerator capacity is static.** Every live InferenceService is `min == max`; HPAs target CPU 60–80%, which says nothing about inference. | 22 of 24 devices idle beside 2 that carry the load, and nothing can move. |
+| **Storage is a hard wall.** One StorageClass (`local-sc`, `no-provisioner`), 30 node-pinned PVs. Six predictors put weights on `emptyDir`. | Every restart re-downloads the model; no stateful workload is possible. |
+
+The good news is that the highest-value actions are also the least risky. Three of
+the top five are reversible in a single command, and the largest single win requires
+no code change at all.
+
+---
+
+## 2. What this platform is for
+
+State it once, because several defects exist only because the purpose was implicit:
+
+> **racmaas is a product inference backend plus a batch compute pool.** It serves
+> the public MaaS and its downstream products. It is not a lab host, and lab
+> volume will never be the lever that raises its utilization.
+
+Demand confirms this: ~38 requests/minute, flat around the clock, no diurnal
+curve, 76% of it on two models. That is a pipeline, not people. Utilization must
+therefore come from **allocation shape, elasticity, and batched work** — not from
+finding more interactive users.
+
+---
+
+## 3. Architecture as built
+
+### 3.1 Physical and platform layer
+
+| | |
+|---|---|
+| Topology | 12 nodes: 3 control plane, 6 CPU workers, 3 accelerator workers |
+| Provisioning | **UPI bare metal.** No Machines, no MachineSets, no ClusterAutoscaler |
+| OpenShift | 4.18.36 |
+| Allocatable (workers) | 2,363.5 cores · 9.17 TiB · 2,250 pods |
+| CPU workers (01–06) | 255.5 cores · ~502 GiB each; no accelerators |
+| Gaudi workers (07, 08) | 287.5 cores · 2.15 TiB · 8 × Gaudi 3 each (Supermicro SYS-822GA-NGR3) |
+| Gaudi worker (09) | 255.5 cores · 1.96 TiB · 8 × Gaudi 3 (Dell XE9680) |
+| Accelerators | 24 × `habana.ai/gaudi` (GAUDI3, device id 1060) |
+| Node taints | **None on any node.** Gaudi nodes are labelled `node-role.kubernetes.io/gaudi` but not tainted |
+
+UPI with no autoscaler is a deliberate constraint, not a defect. It does mean every
+capacity decision is manual, which raises the cost of bad reservations — a point
+that becomes important in §5.
+
+### 3.2 Accelerator stack
+
+| Component | Version / state |
+|---|---|
+| Driver | Habana `1.22.1` (hash `97ec1a4`) |
+| Firmware | `hl-gaudi3-1.22.0-fw-61.3.2` (Zephyr) |
+| Distro | RHEL 9.4 (`418.94.202603181125-0`) |
+| Operator | `habana-ai-operator`, 5 DaemonSets all healthy: `device-plugin` (3/3), `driver` (3/3), `feature-discovery` (9/9), `metric-exporter` (3/3), `runtime` (3/3) |
+| Metrics | `habanalabs_utilization`, `_memory_used_bytes`, `_power_mW`, `_temperature_*` scraped into `openshift-user-workload-monitoring` |
+
+This layer is healthy and is the best-instrumented part of the platform. The defects
+are above it.
+
+### 3.3 Orchestration and serving control
+
+- **Open Data Hub** `rhods-operator 2.25.13`, with the dashboard running.
+- **KServe** in serverless mode (Knative + Istio). `kserve-local-gateway`,
+  `knative-local-gateway`, `istio-ingressgateway` all present.
+- **Knative** `serverless-operator 1.37.4`. `config-autoscaler` has **no**
+  `scale-to-zero-*` or `min-scale` overrides set; `config-deployment`
+  `progress-deadline=1200s`, queue-proxy digest-pinned.
+- **8 InferenceServices**, all `Ready`, all with `minReplicas == maxReplicas`.
+- **Plus 11 plain Deployments** that look like InferenceServices but are not:
+  the CPU arms, the Intel/OVMS fleet models, `whisper-proxy`, and the benchmark.
+  This matters because plain Deployments get no KServe scaling, no metrics service,
+  and no revision history.
+
+### 3.4 Serving runtimes
+
+| Runtime | Used by | Image | Pinned? |
+|---|---|---|---|
+| `odh-vllm-gaudi-rhel9` | deepseek-r1-14b, microsoft-phi-4 | `@sha256:b5c126e9…` | **yes** |
+| `unofficial-gaudi-rhaiis-test:vllm0210` | gpt-oss-120b, qwen36-35b | mutable tag | **no** |
+| `vllm-installer-2.9.0` | qwen3-14b (×2), ny-08, ny-09 | one `@sha256:5a98f7dd…`, one `:latest` | **mixed** |
+| `vllm-cpu-rhel9` | qwen3-14b-xeon-bench | `@sha256:578e9946…` | yes |
+| `llama-cpp-python:latest` | llama-31-70b | mutable tag | **no** |
+| `python-311:latest` + runtime `pip install` | granite-2b, granite-8b, granite-4-tiny, phi3-mini, qwen25-3b, whisper-proxy | mutable tag **+ network install at boot** | **no** |
+| `fleet-controller:<model>` | 5 Intel/OVMS models | local tag, no ImageStream, registry removed | **no** |
+| `whisper-gaudi:latest` | whisper | mutable tag | **no** |
+
+Two different Gaudi vLLM stacks serve the same workload class (`odh-vllm-gaudi`
+sha-pinned vs `unofficial-gaudi-rhaiis-test`), which means identical model types
+are tuned and debugged on different engines.
+
+### 3.5 Model inventory — declared vs actual
+
+| Advertised name | Backing object | Replicas | Accelerator | Serving? |
+|---|---|---|---|---|
+| `deepseek-r1-distill-qwen-14b` | InferenceService | 1 | 4 Gaudi | yes |
+| `gpt-oss-120b` / `gpt-oss-120b-gaudi` | InferenceService | **0** | 2 (unused) | **no** — declared `min=1` |
+| `granite-2b-cpu` | Deployment | 1 | CPU | yes |
+| `granite-3.2-8b-instruct` | Deployment (CPU arm) | 1 | CPU, worker03 | yes — 48% of traffic |
+| `granite-4.0-h-tiny` | Deployment | 1 | CPU, worker06 | yes |
+| `llama-31-70b` | InferenceService | 1 | **CPU** (GGUF Q4_K_M) | yes |
+| `microsoft-phi-4` | InferenceService | 1 | 2 Gaudi | yes — 28% of traffic |
+| `phi3-mini-cpu` | Deployment | 1 | CPU | yes |
+| `qwen25-3b-cpu` | Deployment | 1 | CPU | yes |
+| `qwen3-14b` | InferenceService | **2** | 8 Gaudi (TP4 ×2) | yes |
+| `qwen3-14b-ny-08` | InferenceService | 1 | 4 Gaudi | yes, **as `qwen3-14b`** |
+| `qwen3-14b-ny-09` | InferenceService | 1 | 4 Gaudi | yes, **as `qwen3-14b`** |
+| `qwen36-35b-a3b` / `qwen-3.6-36b-a3b-test` | InferenceService | 1 | 2 Gaudi | yes |
+| `qwen3-235b` | **nothing** | — | — | **no** — routes dead, LiteLLM entry live |
+| `qwen3-4b-instruct-2507-cpu` | **nothing** | — | — | **no** |
+| Intel granite 350m / 2b-int8 / 4.1-3b / phi3-mini / qwen25-3b | Deployments | 1 each | CPU | yes, via `fleet-controller` |
+| `whisper` | Deployment + proxy | 0 + 1 | — | **no** — proxy up, model down |
+| `qwen3-14b-xeon-bench` | Deployment | **4** | CPU | **dormant**, no route |
+
+Three separate catalogues exist and disagree: the public MaaS advertises 22 model
+names, the in-cluster LiteLLM 10, and KServe 8. No layer is the source of truth.
+
+### 3.6 Ingress and routing
+
+```
+Internet
+   │  (14 whitelisted /32 addresses: 12 Rackspace 72.3.134.84-92 + 72.32.204.38,
+   │   4 IBM/AWS 44.253.146.107, 44.232.166.171, 54.69.12.187, 52.89.174.89)
+   ▼
+OpenShift router (IngressController, 3 replicas, access logging DISABLED)
+   │  haproxy.router.openshift.io/ip_whitelist on all 24 routes
+   ▼
+24 published hosts, two naming conventions, same pods:
+   -external  → predictor Service      (20 routes)
+   -direct    → *-metrics Service:8080 (queue-proxy port; 4 routes)
+   ▼
+vLLM / OVMS / llama.cpp / custom python API
+```
+
+Characteristics:
+
+- **No authentication.** Authorisation is an IP allowlist applied at the router.
+  There is no key, no token, no per-tenant identity on the data plane.
+- **No caller visibility.** Ingress SNAT collapses every caller to
+  `10.131.4.2` (worker06 OVN masquerade). Router logging is off, so the
+  allowlisted source is destroyed at the first hop.
+- **Timeout is wrong for LLMs.** 21 of 24 routes inherit HAProxy's **30-second**
+  default. Only `gpt-oss-120b-direct` (300s), `qwen3-235b-direct` (300s),
+  `llama-31-70b-external` (120s), `qwen3-14b-external` (120s) and
+  `qwen36-35b-a3b-external` (120s) override it. Long generations and streaming
+  responses are cut at 30s on the rest.
+- **Four published hosts have no backend:** `gpt-oss-120b-direct`,
+  `qwen3-235b-direct`, `qwen3-235b-external`, `whisper-gaudi`.
+- **A second, partially built router exists.** `fleet-llm-d/fleet-controller`
+  runs in `--mode=inference` with 5 Intel/OVMS backends. `semantic-router` is
+  scaled to 0 and its config references a `qwen3-8b` that is not deployed.
+
+### 3.7 Control plane — LiteMaaS, the path not taken
+
+`maas-rhdp-dev` runs a complete LiteLLM deployment:
+
+| Component | State |
+|---|---|
+| `litellm` | 5 replicas, 2 cores / 5 GiB requested, ~4.4 GiB used |
+| `litellm-postgres-0` | 1 replica, models stored in DB (`STORE_MODEL_IN_DB=True`) |
+| `litellm-redis` | 1 replica |
+| `litellm-frontend` | 3 replicas |
+| `litellm-backend` | 1 replica |
+| Models served | 10, with per-key auth and spend tracking |
+| SpendLogs (24h) | 1,700 rows at a flat **72/hour**, ~90 tokens each, `requester_ip_address` null on every row |
+| Virtual keys | 13 total, **0** with non-zero spend |
+
+Seventy-two rows per hour at ninety tokens is a health loop, not traffic. This stack
+has everything the platform needs — keys, aliases, budgets, routing, a UI — and it
+carries none of the load. The 55,457 daily completions go around it.
+
+Two of its ten registered models (`qwen3-235b`, `qwen3-4b-instruct-2507-cpu`) have
+no backend, and two names are registered more than once (`qwen3-14b` ×4,
+`gpt-oss-120b-gaudi` ×3).
+
+### 3.8 Storage
+
+| | |
+|---|---|
+| StorageClasses | **1** — `local-sc`, provisioner `kubernetes.io/no-provisioner` |
+| PersistentVolumes | 30, all node-pinned local volumes |
+| PersistentVolumeClaims | 18 |
+| Dynamic provisioning | **none** |
+| Model weights | `emptyDir` on deepseek, gpt-oss, llama-70b, phi-4, qwen3-14b, ny-09 |
+
+`emptyDir` means the weights are fetched again on every pod start. For a 70B GGUF or
+a 120B model that is tens of gigabytes per restart, with no cache and no warm start.
+Six predictors are exposed to it, including both of the models that carry 76% of
+accelerator traffic.
+
+### 3.9 Observability
+
+| Signal | State |
+|---|---|
+| vLLM metrics | Exposed and rich — ~351 `vllm:*` lines per InferenceService (queue depth, TTFT, KV cache, throughput) |
+| Prometheus | `openshift-user-workload-monitoring`, Thanos available |
+| ServiceMonitors | 8, one per InferenceService, plus `habana-ai/metric-exporter` and `bmc-monitoring` |
+| Accelerator metrics | `habalanabs_utilization`, memory, power, temperature |
+| **Alerting rules** | 55 PrometheusRules cluster-wide. **Zero** for vLLM, KServe, inference latency, error rate, queue depth, or accelerator utilization |
+| Router access logs | **disabled** |
+| PDBs in `llm-hosting` | **0** |
+
+The platform can see almost everything and alerts on none of it. A node drain takes
+the serving tier down with no PodDisruptionBudget to slow it.
+
+### 3.10 Delivery and supply chain
+
+| | |
+|---|---|
+| GitOps for LLM objects | **none** (24 Argo Applications, all infra/operator scope) |
+| Registry | `managementState: Removed`, no default route |
+| ImageStreams | none outside `openshift*` / `redhat-ods-*` |
+| Tekton / Pipelines | 0 pipelines, 0 runs |
+| Image provenance | mutable tags, locally-built `fleet-controller:*`, runtime `pip install` |
+
+This is the root cause that makes every other defect durable: there is no mechanism
+that would notice a change, review it, or revert it.
+
+---
+
+## 4. The request path as observed
+
+```
+DeepField (infra01)  ─┐
+other tenants        ─┼─►  https://maas-rhdp.apps.maas.redhatworkshops.io   (public MaaS, a different cluster)
+                      │            │  model name translation
+                      │            │  granite-3-2-8b-instruct-cpu → granite-3.2-8b-instruct
+                      │            ▼
+                      └─►  *.apps.ocp-rac-maas.rs-dfw3…  (-external / -direct)
+                                   │  IP allowlist only, no key
+                                   ▼
+                           vLLM / OVMS / llama.cpp
+                                   │
+                                   └── SNAT → 10.131.4.2 (anonymous)
+```
+
+Proven by controlled burst, not inference: 15 requests to `granite-3-2-8b-instruct-cpu`
+produced exactly +16 completions on the racmaas granite predictor (baseline 9 → 25);
+15 to `microsoft-phi-4` produced +16 (2 → 18); controls on `granite-4-0-h-tiny`
+and non-`-cpu` `granite-3-2-8b-instruct` produced nothing.
+
+The public MaaS's own dashboard config labels both models `"Intel Gaudi (rac-maas)"`,
+so the relationship is intended. It is simply not recorded in racmaas, and not
+enforced anywhere.
+
+---
+
+## 5. Allocation map — where the 24 devices went
+
+| Node | Devices | Resident | Workload |
+|---|---|---|---|
+| worker07 | 8 | `qwen3-14b-predictor` ×2 (TP4 each) | same model, two replicas, same node |
+| worker08 | 8 | `microsoft-phi-4` (TP2), `qwen3-14b-ny-08` (TP4), `qwen36-35b-a3b` (TP2) | phi-4 is the only busy one |
+| worker09 | 8 | `deepseek-r1-14b` (TP4), `qwen3-14b-ny-09` (TP4) | deepseek ~2.2k req/day |
+
+Consequences:
+
+- **16 of 24 devices serve the qwen3-14b family.** All three are the same 14B model;
+  two of them even answer to the same served name. `tensor-parallel-size=4` for a
+  14B model is roughly 2–4× over-provisioned.
+- **2 of 24 devices carry ~90% of accelerator work** (`microsoft-phi-4`).
+- **CPU reservations are equally skewed:**
+
+| Bucket | Cores requested | Actual use |
+|---|---|---|
+| `qwen3-14b-xeon-bench` (4 replicas) | **256** | **5 millicores** |
+| Everything else in `llm-hosting` | 268 | ~34 cores across top 5 pods |
+| All other namespaces combined | 52 | low |
+| **Cluster total** | **576** | ~24% of allocatable |
+
+The benchmark alone is 44% of all cluster CPU requests and 49% of `llm-hosting`.
+It has served no requests and holds `ephemeral-storage: 50Gi` × 4.
+
+This is the clearest expression of the platform's problem: **capacity is not scarce,
+reservation is.** A fixed 12-node UPI cluster with no autoscaler cannot absorb a
+dormant 256-core reservation.
+
+---
+
+## 6. Defect register
+
+Severity: **S1** production risk or blocks the platform goal · **S2** material
+inefficiency or correctness issue · **S3** hygiene.
+
+### Governance and delivery
+
+| ID | Sev | Defect | Evidence | Impact |
+|---|---|---|---|---|
+| RAC-01 | S1 | **No GitOps for any LLM object.** 24 Argo Applications, none targeting `llm-hosting`, `maas-rhdp-dev`, `fleet-llm-d`, `habana-ai`. | `oc get applications -A`; objects carry `last-applied-configuration` | No review, drift detection, or rollback. Every fix is a hand edit and every regression is permanent until noticed. |
+| RAC-02 | S1 | **No registry, no pipelines, no ImageStreams.** `managementState: Removed`; 0 pipelines; `fleet-controller:*` tags unresolvable off-node. | registry config, `oc get pipeline -A`, `oc get imagestream -A` | Images are built elsewhere and tagged by hand. Provenance and scanning are impossible. |
+| RAC-03 | S1 | **Runtime `pip install` at container start** in 6 workloads (granite-2b, granite-8b, granite-4-tiny, phi3-mini, qwen25-3b, whisper-proxy) and `torch`/`vllm-cpu` in the CPU arm. | Deployment `args` on each | Non-reproducible, egress-dependent, breaks airgap, silent version drift. Same defect class as the backend `dnf upgrade`. |
+| RAC-04 | S1 | **Mutable tags on serving images:** `:latest` ×4, `unofficial-gaudi-rhaiis-test:vllm0210` ×2, `llama-cpp-python:latest`, `whisper-gaudi:latest`. | §3.4 | A repush changes behaviour with no manifest diff. |
+| RAC-05 | S2 | **No ResourceQuota or LimitRange in `llm-hosting`.** 2 quotas cluster-wide, 0 LimitRanges. | `oc get resourcequota,limitrange -n llm-hosting` | One namespace can starve the cluster; caused by a benchmark, not by demand. |
+| RAC-06 | S2 | **No PodDisruptionBudget in `llm-hosting`.** 21 PDBs cluster-wide, 0 here. | `oc get pdb -n llm-hosting` | Any node drain silently removes serving capacity. |
+
+### Control plane and attribution
+
+| ID | Sev | Defect | Evidence | Impact |
+|---|---|---|---|---|
+| RAC-07 | S1 | **No authentication on the data plane.** 24 routes, IP allowlist only. | route annotations | No per-tenant identity; allowlist is the entire security model. |
+| RAC-08 | S1 | **Attribution impossible.** SNAT to `10.131.4.2`; router logging off; `requester_ip_address` null on all SpendLogs. | router config, LiteLLM DB | Cannot size, charge, rate-limit, or deprecate. Every later decision is guesswork. |
+| RAC-09 | S1 | **The authenticated stack carries no traffic.** LiteLLM serves 10 models with keys; 55,457 daily completions bypass it. | SpendLogs 72/hr health loop; burst test | Two parallel front doors, and the governed one is decorative. |
+| RAC-10 | S2 | **LiteLLM advertises two models with no backend** (`qwen3-235b`, `qwen3-4b-instruct-2507-cpu`) and duplicates two names (`qwen3-14b` ×4, `gpt-oss-120b-gaudi` ×3). | `LiteLLM_ProxyModelTable` | Requests for those names fail; duplicate rows make routing ambiguous. |
+| RAC-11 | S2 | **Three disagreeing catalogues.** Public MaaS 22 names, in-cluster LiteLLM 10, KServe 8. | §3.5 | A rename anywhere silently reroutes traffic. `granite-3-2-8b-instruct-cpu` vs `granite-3-2-8b-instruct` is already two different clusters. |
+
+### Routing
+
+| ID | Sev | Defect | Evidence | Impact |
+|---|---|---|---|---|
+| RAC-12 | S2 | **30-second default timeout on 21 of 24 routes.** | route annotations | Long generations and streams are cut off; appears as a model fault. |
+| RAC-13 | S2 | **Four published hosts have no backend:** `gpt-oss-120b-direct`, `qwen3-235b-direct`, `qwen3-235b-external`, `whisper-gaudi`. | route→endpoints check | Published 404/503 surface; confuses consumers and monitoring. |
+| RAC-14 | S3 | **Two routers plus raw routes.** `fleet-controller` (5 backends) + `semantic-router` (scaled 0, config references undeployed `qwen3-8b`) + LiteLLM + direct routes. | §3.6 | Three competing answers to "where do requests enter". |
+
+### Serving and capacity
+
+| ID | Sev | Defect | Evidence | Impact |
+|---|---|---|---|---|
+| RAC-15 | S1 | **256 cores reserved by a dormant benchmark.** `qwen3-14b-xeon-bench`, 4 × 64c, 5 millicores used, 0 requests served, running since 2026-12-01. | pods, `adm top`, logs | 44% of cluster CPU requests buy nothing; blocks any new reservation. |
+| RAC-16 | S1 | **All live InferenceServices are `min == max`.** HPAs target CPU 60–80%. | IS/HPA specs | No elasticity, no scale-to-zero. 22 of 24 devices idle beside 2. |
+| RAC-17 | S2 | **qwen3-14b family holds 16 of 24 devices**, TP4 each, two replicas co-located on worker07. | §5 | Over-provisioned by ~4×; the largest single accelerator reservation. |
+| RAC-18 | S2 | **`ny-08` and `ny-09` pass two `--served-model-name` flags;** last wins (`qwen3-14b`). Three deployments answer to one name. | Deployment args | Route names lie about what is served; routing is unpredictable. |
+| RAC-19 | S2 | **The largest model runs on CPU.** `llama-31-70b` Q4_K_M GGUF, 64 threads, worker01, `llama-cpp-python:latest`. | Deployment spec | 70B on CPU while Gaudi idles; highest-latency path on the platform. |
+| RAC-20 | S2 | **CPU arm is production by accident.** `granite-3.2-8b` = 48% of traffic, no HPA, pinned to worker03, 32c req / 128c limit. | §3.5, A/B | A comparison rig is the busiest and least protected workload. |
+| RAC-21 | S2 | **`gpt-oss-120b` declared `min=1` but running at 0 replicas** with no endpoints. | IS vs Deployment | Declared-available model is unavailable. |
+| RAC-22 | S3 | **Gaudi nodes are untainted.** Tolerations reference `habana.ai/gaudi=NoSchedule`, a taint that does not exist. | `oc get nodes`, deployment tolerations | CPU workloads can consume accelerator-node CPU/memory; the tolerations are noise. |
+
+### Storage and observability
+
+| ID | Sev | Defect | Evidence | Impact |
+|---|---|---|---|---|
+| RAC-23 | S1 | **`local-sc` only, no provisioner.** 30 node-pinned PVs, 18 PVCs. | StorageClass list | Hard wall for any stateful workload or new namespace. |
+| RAC-24 | S1 | **Model weights on `emptyDir`** for 6 predictors, including both hot accelerator models. | volume inspection | Full re-download on every restart; tens of GB, no cache, no warm start. |
+| RAC-25 | S2 | **No LLM alerting.** 55 PrometheusRules, zero for vLLM/KServe/inference. | rule inventory | Rich metrics, no paging. Outages are found by users. |
+| RAC-26 | S3 | **No NetworkPolicies in `llm-hosting`.** 34 cluster-wide, 0 here. | `oc get networkpolicy -n llm-hosting` | No tenant isolation between models. |
+
+---
+
+## 7. Prioritized plan — biggest value, least risk
+
+Ranking rule: each action is scored **Value** (capacity freed, risk removed,
+capability gained) against **Risk** (blast radius × reversibility). Actions are
+sequenced so that no later step depends on an unproven earlier one.
+
+### Phase 0 — reversible in one command (do this week)
+
+| # | Action | Value | Risk | Effect |
+|---|---|---|---|---|
+| 0.1 | **Scale `qwen3-14b-xeon-bench` to 0** (confirm the benchmark is complete first) | 5 | 1 | Frees **256 cores** — 44% of cluster requests. One `oc scale`, fully reversible. |
+| 0.2 | **Enable router access logging for 24h**, then disable | 5 | 1 | Names the 14 allowlisted callers for the first time. Time-boxed, no behaviour change. |
+| 0.3 | **Set `haproxy.router.openshift.io/timeout=300s`** on the 21 default routes | 4 | 1 | Removes truncation on long generations and streams. |
+| 0.4 | **Delete the 4 dead routes** (or scale their targets up) | 3 | 1 | Removes published 503s and catalog confusion. |
+| 0.5 | **Record the public-MaaS → racmaas dependency** in the change record | 4 | 1 | Converts an unannounced outage risk into a known one. Documentation only. |
+| 0.6 | **Write a PDB for `granite-3.2-8b` and `microsoft-phi-4`** | 3 | 1 | Stops a drain from taking the two hot models down at once. |
+
+Phase 0 requires no image change, no restart of a serving pod, and no client
+coordination. It frees a quarter of the cluster and makes the next phase measurable.
+
+### Phase 1 — freeze and make observable (this sprint)
+
+| # | Action | Value | Risk | Effect |
+|---|---|---|---|---|
+| 1.1 | **Pin every serving image by digest**, including `:latest` and `unofficial-*` | 5 | 2 | Reproducible restarts; a repush can no longer change behaviour. |
+| 1.2 | **Fix the duplicate `--served-model-name`** on `ny-08`/`ny-09` | 3 | 1 | Route names become truthful. |
+| 1.3 | **Remove phantom and duplicate LiteLLM model rows** | 2 | 1 | Eliminates known-failing names. |
+| 1.4 | **Add LLM alerting:** queue depth, TTFT p95, 5xx rate, KV-cache saturation, device utilization, `Waiting > 0` | 4 | 1 | Turns 351 metric lines per model into pages. |
+| 1.5 | **Add `ResourceQuota` + `LimitRange` to `llm-hosting`**, sized after 0.1 | 4 | 2 | Prevents a benchmark from starving the cluster again. |
+| 1.6 | **Taint Gaudi nodes and correct the tolerations** | 3 | 2 | Keeps CPU workloads off accelerator hosts; removes a false signal. |
+| 1.7 | **Replace runtime `pip install` with built, pinned images** | 5 | 2 | Kills the largest supply-chain and cold-start liability. |
+
+### Phase 2 — the structural fixes (next 2–3 sprints)
+
+| # | Action | Value | Risk | Effect |
+|---|---|---|---|---|
+| 2.1 | **Elasticity:** `minReplicas: 0` for tail models, one warm replica for `microsoft-phi-4`, autoscale on **queue depth / concurrent requests**, not CPU | 5 | 3 | Converts 22 reserved-idle devices into capacity. This is the change that makes the cluster elastic. |
+| 2.2 | **Right-size:** `qwen3-14b` TP 4→2 (or 1), collapse the three identical qwen3-14b deployments into one | 4 | 3 | Frees ~8–12 devices today. Correctly sized, current load fits in ~2 devices. |
+| 2.3 | **Single authenticated door:** route all `-external`/`-direct` traffic through LiteLLM (or `fleet-controller`), retire raw unauthenticated access | 5 | 4 | The prerequisite for attribution, quota, routing and deprecation. Highest value; sequenced late because it needs client coordination. |
+| 2.4 | **Consolidate the two stacks** into one control plane with one catalogue | 4 | 3 | Ends the 22-vs-10-vs-8 catalogue divergence. |
+| 2.5 | **Give the CPU arm a defined role:** either a dedicated production replica with a pinned image and HPA, or a benchmark replica isolated from DeepField | 4 | 3 | Removes the "benchmark is production" ambiguity. |
+
+### Phase 3 — remove the walls (quarter)
+
+| # | Action | Value | Risk | Effect |
+|---|---|---|---|---|
+| 3.1 | **Adopt the whole LLM stack into Argo CD** (app-of-apps over `llm-hosting`, `maas-rhdp-dev`, `fleet-llm-d`) | 5 | 2 | Drift detection, review, and rollback for the first time. Can adopt existing objects without recreation. |
+| 3.2 | **Add dynamic storage** (ODF or NFS) and move model weights off `emptyDir` | 5 | 3 | Retires the storage wall; enables warm starts and stateful workloads. |
+| 3.3 | **Build a model-cache and artifact path** (registry or Quay promotion + pinned digests) | 4 | 2 | Completes RAC-02/RAC-24. |
+| 3.4 | **Move `llama-31-70b` to Gaudi** or retire it | 3 | 3 | Removes the worst latency path and a 64-thread CPU hog. |
+
+### Phase 4 — raise utilization deliberately
+
+| # | Action | Value | Risk | Effect |
+|---|---|---|---|---|
+| 4.1 | **Add a preemptible batch/eval lane** on the idle Gaudi: own namespace, `PriorityClass`, quota, and scale-to-zero | 5 | 3 | The only workload class that *wants* a fixed interruptible pool. This is how a fixed UPI cluster reaches 40–60% device utilization without new hardware. |
+| 4.2 | **Pick one router and delete the others** | 3 | 2 | Ends RAC-14. |
+
+### Cumulative effect of Phase 0 + 1
+
+| Metric | Now | After Phase 0–1 |
+|---|---|---|
+| CPU requested, cluster | 576 cores | ~320 cores |
+| CPU requested, `llm-hosting` | 524 cores | ~268 cores |
+| Routes on 30s timeout | 21 | 0 |
+| Published dead hosts | 4 | 0 |
+| Named callers | 0 | 14 (from 24h of logs) |
+| LLM alert rules | 0 | ~6 |
+| Mutable serving images | 8+ | 0 |
+| Reproducible restarts | partially | yes |
+
+---
+
+## 8. Target architecture
+
+```
+                        ┌──────────────────────────────────────────┐
+   public MaaS ────────►│  ingress (TLS, IP allowlist, 300s, logs) │
+   products             └──────────────────┬───────────────────────┘
+                                           ▼
+                        ┌──────────────────────────────────────────┐
+                        │  ONE governed router                     │
+                        │  keys · aliases · budgets · rate limits  │
+                        │  model catalogue = source of truth       │
+                        │  request logs with real client identity  │
+                        └──────────────────┬───────────────────────┘
+                                           ▼
+             ┌─────────────────────────────┴──────────────────────────┐
+             ▼                             ▼                          ▼
+   ┌──────────────────┐        ┌────────────────────┐      ┌──────────────────┐
+   │ interactive tier │        │ batch / eval tier  │      │ CPU control tier │
+   │ Gaudi, min 0/1   │        │ preemptible Gaudi  │      │ pinned image,    │
+   │ queue-depth AS   │        │ own PriorityClass  │      │ own HPA, own SLO │
+   │ warm phi-4 only  │        │ scale to zero      │      │                  │
+   └────────┬─────────┘        └─────────┬──────────┘      └────────┬─────────┘
+            └──────────────┬─────────────┴──────────────────────────┘
+                           ▼
+            ┌──────────────────────────────────────────┐
+            │ model cache (PVC / registry, digest-pin) │
+            └──────────────────┬───────────────────────┘
+                               ▼
+            ┌──────────────────────────────────────────┐
+            │ KServe + vLLM-Gaudi (one runtime family) │
+            │ tainted Gaudi pool · device plugin · exp │
+            └──────────────────┬───────────────────────┘
+                               ▼
+            ┌──────────────────────────────────────────┐
+            │ Argo CD (app-of-apps) · quotas · PDBs    │
+            │ alerts on TTFT/queue/5xx/device util     │
+            └──────────────────────────────────────────┘
+```
+
+The target is not more hardware. It is the same 24 devices with:
+
+1. **one door** that can name a caller,
+2. **one catalogue** that is the source of truth,
+3. **elasticity** on the interactive tier and a separate interruptible batch tier,
+4. **weights that survive a restart**, and
+5. **everything in Git**, so a change can be reviewed and undone.
+
+---
+
+## 9. What not to do
+
+- **Do not add nodes or accelerators.** The cluster is 24% requested and under 5%
+  used. RAC-15 alone is 44% of requests for zero work.
+- **Do not size on the 2.4% average.** Serving is sized for p95 and burst; a low
+  average is normal. The defect is allocation shape (RAC-16/RAC-17), which is
+  fixable without touching demand.
+- **Do not put lab seats here.** Unchanged: storage (RAC-23) alone rules it out,
+  and the tenancy/separation work would exceed the value.
+- **Do not chase lab volume to justify the reservation.** Labs are few and
+  contribute no measurable load. Utilization comes from elasticity, density, and
+  batch work.
+- **Do not start with the proxy.** 2.3 is the highest-value change and the highest
+  risk. Do 0.2 first so you know who the clients are before you ask them for keys.
+- **Do not delete a "dead" workload without confirming intent.** Three things look
+  like leftovers and may be experiments: `qwen3-14b-xeon-bench` (CPU-vs-Gaudi
+  benchmark), the `granite-3.2-8b` CPU arm (comparison arm), and `qwen3-235b`
+  (declared, unbacked). Confirm, then act.
+
+---
+
+## 10. Decisions needed
+
+1. **Is `qwen3-14b-xeon-bench` finished?** If yes, 0.1 is the single best action on
+   the cluster. If no, give it a deadline and a TTL.
+2. **Is the CPU arm still a comparison, or is it production?** The answer changes
+   whether 2.5 isolates it or promotes it.
+3. **Which router wins** — LiteLLM or `fleet-controller`? Everything in Phase 2
+   depends on this choice.
+4. **Who owns the public-MaaS → racmaas dependency** on the other side? Phase 0.5
+   only records it; someone has to confirm it.
+5. **Is `qwen3-235b` returning?** It is advertised in LiteLLM and has two published
+   routes with nothing behind them.

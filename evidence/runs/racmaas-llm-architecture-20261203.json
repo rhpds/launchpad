@@ -1,0 +1,167 @@
+{
+  "schema": "launchpad.redhat.com/racmaas-llm-architecture/v1",
+  "record_id": "racmaas-llm-architecture-20261203",
+  "observed_at": "2026-12-03T19:10:00Z",
+  "scope": "ocp-rac-maas LLM platform; infra01 excluded",
+  "cluster": {
+    "name": "ocp-rac-maas",
+    "api": "https://api.ocp-rac-maas.rs-dfw3.infra.demo.redhat.com:6443",
+    "openshift_version": "4.18.36",
+    "provisioning": "UPI bare metal; no Machines, MachineSets, or ClusterAutoscaler",
+    "nodes": {"control_plane": 3, "cpu_workers": 6, "accelerator_workers": 3},
+    "allocatable_workers": {"cpu_cores": 2363.5, "memory_mib": 9607386, "pods": 2250},
+    "accelerators": {"resource": "habana.ai/gaudi", "count": 24, "type": "GAUDI3", "device_id": "1060"},
+    "gaudi_nodes": {
+      "ocp-rac-maas-worker07": {"cpu": "287500m", "memory": "2311491476Ki", "gaudi": 8, "model": "Supermicro SYS-822GA-NGR3"},
+      "ocp-rac-maas-worker08": {"cpu": "287500m", "memory": "2311491412Ki", "gaudi": 8, "model": "Supermicro SYS-822GA-NGR3"},
+      "ocp-rac-maas-worker09": {"cpu": "255500m", "memory": "2054417312Ki", "gaudi": 8, "model": "Dell XE9680"}
+    },
+    "node_taints": "none on any node; habana.ai/gaudi taint referenced by tolerations does not exist",
+    "storage": {"storage_classes": ["local-sc"], "provisioner": "kubernetes.io/no-provisioner", "pvs": 30, "pvcs": 18, "dynamic_provisioning": false},
+    "registry": "managementState=Removed",
+    "pipelines": {"pipelines": 0, "pipelineruns": 0},
+    "imagestreams_non_platform": 0
+  },
+  "accelerator_stack": {
+    "operator": "habana-ai-operator",
+    "driver_version": "1.22.1",
+    "driver_hash": "97ec1a4",
+    "firmware": "hl-gaudi3-1.22.0-fw-61.3.2",
+    "distro": "rhel_9.4",
+    "distro_ostree": "418.94.202603181125-0",
+    "daemonsets": {
+      "habana-ai-device-plugin-ds": "3/3",
+      "habana-ai-driver-ocp-9-4-418-94-202603181125-0-ds": "3/3",
+      "habana-ai-feature-discovery-ds": "9/9",
+      "habana-ai-metric-exporter-ds": "3/3",
+      "habana-ai-runtime-ds": "3/3"
+    }
+  },
+  "serving_control": {
+    "odh": "rhods-operator 2.25.13",
+    "kserve_mode": "serverless (Knative + Istio)",
+    "serverless_operator": "1.37.4",
+    "knative_autoscaler_overrides": "none (no scale-to-zero or min-scale settings)",
+    "inferenceservices": 8,
+    "plain_deployments_masquerading_as_services": 11,
+    "all_inferenceservices_min_equals_max": true
+  },
+  "device_allocation": {
+    "ocp-rac-maas-worker07": [
+      {"workload": "qwen3-14b-predictor", "replicas_on_node": 2, "tensor_parallel": 4, "devices": 8}
+    ],
+    "ocp-rac-maas-worker08": [
+      {"workload": "microsoft-phi-4-predictor", "tensor_parallel": 2, "devices": 2},
+      {"workload": "qwen3-14b-ny-08-predictor", "tensor_parallel": 4, "devices": 4},
+      {"workload": "qwen36-35b-a3b-predictor", "tensor_parallel": 2, "devices": 2}
+    ],
+    "ocp-rac-maas-worker09": [
+      {"workload": "deepseek-r1-distill-qwen-14b-predictor", "tensor_parallel": 4, "devices": 4},
+      {"workload": "qwen3-14b-ny-09-predictor", "tensor_parallel": 4, "devices": 4}
+    ],
+    "summary": "24/24 devices requested. qwen3-14b family (3 deployments, same 14B model) holds 16 of 24. microsoft-phi-4, on 2 devices, carries ~90% of accelerator work."
+  },
+  "cpu_reservation": {
+    "cluster_total_requested_m": 576131,
+    "llm_hosting_requested_cores": 524,
+    "llm_hosting_breakdown": {
+      "qwen3-14b-xeon-bench": {"cores": 256, "replicas": 4, "actual_use_millicores_per_pod": 5, "requests_served": 0, "started": "2026-12-01T02:25:36Z", "ephemeral_storage_per_pod": "50Gi"},
+      "everything_else": {"cores": 268, "actual_use_top_5_pods_cores": 34}
+    },
+    "other_namespaces_cores": 52,
+    "benchmark_share_of_cluster_requests": 0.444
+  },
+  "catalogue_divergence": {
+    "public_maas_model_names": 22,
+    "in_cluster_litellm_model_names": 10,
+    "kserve_inferenceservices": 8,
+    "litellm_models": ["deepseek-r1-distill-qwen-14b", "gpt-oss-120b-gaudi", "granite-2b-cpu", "llama-31-70b", "microsoft-phi-4", "phi3-mini-cpu", "qwen25-3b-cpu", "qwen3-14b", "qwen3-235b", "qwen3-4b-instruct-2507-cpu"],
+    "litellm_models_without_backend": ["qwen3-235b", "qwen3-4b-instruct-2507-cpu"],
+    "litellm_duplicate_model_rows": {"qwen3-14b": 4, "gpt-oss-120b-gaudi": 3}
+  },
+  "ingress": {
+    "router_replicas": 3,
+    "access_logging": "disabled",
+    "published_routes_llm_hosting": 24,
+    "authorisation": "haproxy.router.openshift.io/ip_whitelist only; no key or token",
+    "whitelist_addresses": ["54.69.12.187/32", "44.232.166.171/32", "44.253.146.107/32", "52.89.174.89/32", "72.3.134.84/32", "72.3.134.85/32", "72.3.134.86/32", "72.3.134.87/32", "72.3.134.88/32", "72.3.134.89/32", "72.3.134.90/32", "72.3.134.91/32", "72.3.134.92/32", "72.32.204.38/32"],
+    "routes_on_default_30s_timeout": 21,
+    "routes_with_overrides": {"gpt-oss-120b-direct": "300s", "qwen3-235b-direct": "300s", "llama-31-70b-external": "120s", "qwen3-14b-external": "120s", "qwen36-35b-a3b-external": "120s"},
+    "dead_routes": ["gpt-oss-120b-direct", "qwen3-235b-direct", "qwen3-235b-external", "whisper-gaudi"],
+    "client_identity_destroyed_by_snat": "10.131.4.2 (worker06 OVN masquerade)"
+  },
+  "control_plane_litemaas": {
+    "namespace": "maas-rhdp-dev",
+    "components": {"litellm": 5, "litellm-frontend": 3, "litellm-backend": 1, "litellm-postgres": 1, "litellm-redis": 1},
+    "requested": {"cpu_cores": 2, "memory_gi": 5},
+    "actual_memory_gi_across_litellm_replicas": 4.4,
+    "spend_logs_24h": 1700,
+    "spend_logs_per_hour": 72,
+    "tokens_per_row": 90,
+    "requester_ip_address": "null on every row",
+    "virtual_keys": 13,
+    "virtual_keys_with_spend": 0,
+    "conclusion": "health loop only; not in the traffic path"
+  },
+  "storage_defects": {
+    "predictors_on_emptydir": ["deepseek-r1-distill-qwen-14b", "gpt-oss-120b", "llama-31-70b", "microsoft-phi-4", "qwen3-14b", "qwen3-14b-ny-09"],
+    "predictors_with_model_pvc": ["granite-2b-cpu", "granite-3.2-8b-instruct", "granite-4.0-h-tiny", "phi3-mini-cpu", "qwen25-3b-cpu", "qwen3-14b-ny-08"],
+    "consequence": "weights re-downloaded on every pod start for six predictors, including both hot accelerator models"
+  },
+  "observability": {
+    "vllm_metric_lines_per_inferenceservice": 351,
+    "servicemonitors": 8,
+    "prometheusrules_total": 55,
+    "prometheusrules_for_llm": 0,
+    "pdbs_in_llm_hosting": 0,
+    "resourcequotas_in_llm_hosting": 0,
+    "limitranges_in_llm_hosting": 0,
+    "networkpolicies_in_llm_hosting": 0
+  },
+  "delivery": {
+    "argo_applications_total": 24,
+    "argo_applications_targeting_llm_namespaces": 0,
+    "evidence": "no Application has destination namespace in {llm-hosting, maas-rhdp-dev, fleet-llm-d, habana-ai}; objects carry kubectl.kubernetes.io/last-applied-configuration",
+    "mutable_image_tags": ["vllm-installer-2.9.0:latest", "unofficial-gaudi-rhaiis-test:vllm0210", "llama-cpp-python:latest", "whisper-gaudi:latest", "python-311:latest", "fleet-controller:<model>"],
+    "runtime_pip_install_workloads": ["granite-2b-cpu", "granite-3.2-8b-instruct", "granite-4.0-h-tiny", "phi3-mini-cpu", "qwen25-3b-cpu", "whisper-proxy"]
+  },
+  "serving_runtime_divergence": {
+    "gaudi_vllm_stacks": ["odh-vllm-gaudi-rhel9@sha256:b5c126e90ea9cbb7cfb597779a3141757ebcef79290d3c18d188caf28e090bf4", "unofficial-gaudi-rhaiis-test:vllm0210"],
+    "duplicate_served_model_name": {"workloads": ["qwen3-14b-ny-08-predictor", "qwen3-14b-ny-09-predictor"], "flags": "--served-model-name=qwen3-14b-ny-08 --served-model-name=qwen3-14b", "effective": "qwen3-14b"}
+  },
+  "defects": [
+    {"id": "RAC-01", "severity": "S1", "title": "No GitOps for any LLM object"},
+    {"id": "RAC-02", "severity": "S1", "title": "No registry, pipelines, or ImageStreams"},
+    {"id": "RAC-03", "severity": "S1", "title": "Runtime pip install at container start"},
+    {"id": "RAC-04", "severity": "S1", "title": "Mutable serving image tags"},
+    {"id": "RAC-05", "severity": "S2", "title": "No ResourceQuota or LimitRange in llm-hosting"},
+    {"id": "RAC-06", "severity": "S2", "title": "No PodDisruptionBudget in llm-hosting"},
+    {"id": "RAC-07", "severity": "S1", "title": "No authentication on the data plane"},
+    {"id": "RAC-08", "severity": "S1", "title": "Attribution impossible"},
+    {"id": "RAC-09", "severity": "S1", "title": "Authenticated stack carries no traffic"},
+    {"id": "RAC-10", "severity": "S2", "title": "LiteLLM phantom and duplicate model rows"},
+    {"id": "RAC-11", "severity": "S2", "title": "Three disagreeing catalogues"},
+    {"id": "RAC-12", "severity": "S2", "title": "30s default timeout on 21 of 24 routes"},
+    {"id": "RAC-13", "severity": "S2", "title": "Four published hosts with no backend"},
+    {"id": "RAC-14", "severity": "S3", "title": "Two routers plus raw routes"},
+    {"id": "RAC-15", "severity": "S1", "title": "256 cores reserved by a dormant benchmark"},
+    {"id": "RAC-16", "severity": "S1", "title": "All live InferenceServices min == max; HPAs on CPU"},
+    {"id": "RAC-17", "severity": "S2", "title": "qwen3-14b family holds 16 of 24 devices, TP4"},
+    {"id": "RAC-18", "severity": "S2", "title": "Duplicate served-model-name flags on ny-08/ny-09"},
+    {"id": "RAC-19", "severity": "S2", "title": "Largest model runs on CPU"},
+    {"id": "RAC-20", "severity": "S2", "title": "CPU arm is production by accident"},
+    {"id": "RAC-21", "severity": "S2", "title": "gpt-oss-120b declared min=1 but at 0 replicas"},
+    {"id": "RAC-22", "severity": "S3", "title": "Gaudi nodes untainted; tolerations reference absent taint"},
+    {"id": "RAC-23", "severity": "S1", "title": "local-sc only, no provisioner"},
+    {"id": "RAC-24", "severity": "S1", "title": "Model weights on emptyDir"},
+    {"id": "RAC-25", "severity": "S2", "title": "No LLM alerting"},
+    {"id": "RAC-26", "severity": "S3", "title": "No NetworkPolicies in llm-hosting"}
+  ],
+  "method_notes": [
+    "All reads used a dedicated CA-pinned kubeconfig; ~/.kube/config was not modified",
+    "No credentials were printed; LiteLLM master key was read in-pod and used only for a local /v1/models call",
+    "Route health was measured by comparing each route target Service to its Endpoints",
+    "Benchmark dormancy confirmed by pod start time, oc adm top, and zero POST/chat-completions lines in logs",
+    "Traffic and accelerator utilization figures are carried forward from racmaas-attribution-and-ab-20261203.json and were not re-derived here"
+  ]
+}
